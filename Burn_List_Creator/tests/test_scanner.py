@@ -111,7 +111,12 @@ def test_unreadable_file_goes_to_scan_errors(env, monkeypatch):
     assert res.errors == 1 and res.files_hashed == 4
     err = conn.execute("SELECT relpath, message FROM scan_errors").fetchone()
     assert err["relpath"] == "other.bin" and "access denied" in err["message"]
-    assert conn.execute("SELECT COUNT(*) FROM files WHERE relpath='other.bin'").fetchone()[0] == 0
+    # pass 1 still listed it (hash NULL = pending), but it never shows up as a dupe candidate
+    row = conn.execute("SELECT hash FROM files WHERE relpath='other.bin'").fetchone()
+    assert row is not None and row["hash"] is None
+    assert conn.execute("SELECT COUNT(*) FROM file_ranked WHERE relpath='other.bin'").fetchone()[0] == 0
+    monkeypatch.setattr(scanner_mod, "hash_file", real)
+    assert scan(dbp).files_hashed == 1                              # retried (and fixed) on the next scan
 
 
 def test_exclusions_and_min_size(env):
@@ -145,12 +150,36 @@ def test_cancel_leaves_consistent_db_and_resumes(env, monkeypatch):
     res = Scanner(dbp, {**SETTINGS, "workers": 1}, cancel=cancel).scan()
     assert res.cancelled
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    assert conn.execute("SELECT COUNT(*) FROM files WHERE hash IS NULL").fetchone()[0] == 0
+    # pass 1 had finished: the full list is in the DB, some rows still waiting for a hash
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 40
     assert conn.execute("SELECT COUNT(*) FROM files WHERE missing=1").fetchone()[0] == 0
-    assert 0 < conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] < 40
+    hashed = conn.execute("SELECT COUNT(*) FROM files WHERE hash IS NOT NULL").fetchone()[0]
+    assert 0 < hashed < 40
     monkeypatch.setattr(scanner_mod, "hash_file", real)
-    res2 = scan(dbp)                                               # a fresh scan finishes the job
-    assert not res2.cancelled and conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 40
+    res2 = scan(dbp)                                               # resumes: hashes ONLY the pending rows
+    assert not res2.cancelled and res2.files_hashed == 40 - hashed
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE hash IS NULL").fetchone()[0] == 0
+
+
+def test_each_path_listed_once(env):
+    tmp, dbp, conn = env
+    make_two_roots(env)
+    scan(dbp), scan(dbp), scan(dbp)
+    n = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    assert n == 5 and conn.execute("SELECT COUNT(DISTINCT root_id || '|' || relpath) FROM files").fetchone()[0] == 5
+
+
+def test_scan_include_masks_and_widening(env):
+    tmp, dbp, conn = env
+    r = tmp / "mix"
+    write(r / "a.mp4", b"v" * 50)
+    write(r / "b.jpg", b"i" * 50)
+    write(r / "c.txt", b"t" * 50)
+    db.add_root(conn, r)
+    assert scan(dbp, settings={**SETTINGS, "scan_include": ["Videos"]}).files_seen == 1
+    assert scan(dbp, settings={**SETTINGS, "scan_include": ["Videos", "*.jpg"]}).files_seen == 2
+    assert scan(dbp, settings={**SETTINGS, "scan_include": ["mp4"]}).files_seen == 1          # bare extension
+    assert scan(dbp).files_seen == 3                                                          # no mask = all
 
 
 def test_keep_override_wins_and_falls_back(env):

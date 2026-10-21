@@ -5,7 +5,7 @@ content, and builds a **deduplicated, disc-sized burn list** (DVD / DVD-DL / Blu
 archive can be burned with no duplicate files. It never modifies source files and does not burn —
 it stages files and writes lists for Windows' burner / ImgBurn.
 
-**Current version: 0.1.0** (Phase 1 of 5: core + CLI; GUI not built yet). Full spec: [PLAN.md](PLAN.md).
+**Current version: 0.1.0** (Phases 1-2 of 5: core, planner, exporter + CLI; GUI not built yet). Full spec: [PLAN.md](PLAN.md).
 
 ## Design in brief
 - All copies stay in the database; only the burn list is deduplicated (a view ranks copies per hash;
@@ -13,16 +13,28 @@ it stages files and writes lists for Windows' burner / ImgBurn.
 - **Discs are flat** (no folders). File names over 250 characters are truncated (extension kept) and
   name collisions are numbered like Windows copies: `IMG_0001.jpg`, `IMG_0001 (2).jpg`, …
   A manifest maps every disc name back to its source path.
-- Incremental: a rescan only re-hashes files whose size or modified time changed.
+- Two-pass scan: pass 1 lists every file path into the database, pass 2 hashes the rows still
+  waiting, one at a time. A cancelled scan resumes where it stopped, and a rescan only re-hashes
+  files whose size or modified time changed.
+- File-type masks (Images, Videos, Documents, ... or `*.psd, mp4`) let one scan feed separate
+  Video / Picture / Document disc sets.
 - Portable: `settings.json` and `burnlist.db` live next to the EXE (project folder in dev).
 
-## Usage (Phase 1, CLI)
+## Usage (CLI)
 ```
 python main.py --cli add-root "D:\Backups\Image1" --label Master --priority 10
 python main.py --cli add-root "E:\OldDrive" --priority 50
 python main.py --cli scan
 python main.py --cli dupes
 python main.py --cli roots
+```
+Separate discs by file type (presets like FolderSync: Images, Videos, Documents, Audio, ...; or masks `*.psd, mp4`):
+```
+python main.py --cli scan --only "Videos, Images"        # only list/hash these types (optional)
+python main.py --cli plan --only Videos --media BD-25 --save
+python main.py --cli export --out D:\Staging             # copies flat disc folders + manifests
+python main.py --cli mark-burned 1                        # after burning; later plans skip those files
+python main.py --cli discs
 ```
 Run the tests: `..\.venv\Scripts\python.exe -m pytest -q`
 
@@ -32,4 +44,4 @@ Run the tests: `..\.venv\Scripts\python.exe -m pytest -q`
 
 ## Recent Changes
 ### v0.1.0 (in progress)
-- Phase 1: database, hasher, incremental scanner, CLI, tests, icon. See [CHANGELOG.md](CHANGELOG.md).
+- Phases 1-2: database, hasher, two-pass scanner, file-type masks, planner, exporter, CLI, 39 tests, icon. See [CHANGELOG.md](CHANGELOG.md).

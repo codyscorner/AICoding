@@ -1,6 +1,17 @@
 # Changelog
 
 ## v0.1.0 (in progress)
+- **Phase 2 — planner + exporter:** `media.py` presets (DVD-5/9, BD-25/50, Custom) with safety margin,
+  4 KB per-file overhead and a fixed manifest reserve; `planner.py` (ranking query, exclusions,
+  already-burned/staged filter, first-fit-decreasing packing, too-large list, `make_disc_name()`);
+  `exporter.py` (hash-while-copy staging, `MANIFEST.csv` on the disc, `_manifest.csv`, `_files.txt`,
+  `_skipped_duplicates.csv`, resume on re-export, free-space check); CLI `plan|export|discs|mark-burned|delete-disc`.
+- **Two-pass scan** (user design): pass 1 lists every path into the DB, pass 2 hashes the rows still
+  NULL one at a time. Cancel/crash loses nothing; a changed file's stale hash is cleared immediately.
+- **File-type masks + disc sets:** presets/masks in the FolderSync / File Copy Move Manager style
+  (`*.mp4, *.mkv`, bare `mp4`, Images/Videos/Documents/...). `scan --only` limits what is hashed,
+  `plan --only Videos` builds a separate disc set (`discs.kind`); replanning one kind never discards another.
+- 39 pytest tests.
 - **Phase 1 — core + CLI:** SQLite database (`roots`, `files`, `scans`, `scan_errors`, `discs`, `disc_files`,
   `keep_overrides`, `file_ranked` view), BLAKE2b-256 hasher, incremental threaded scanner (skips unchanged
   files by size+mtime, flags vanished files `missing`, never marks an offline root's files missing, logs

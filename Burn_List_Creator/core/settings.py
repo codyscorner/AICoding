@@ -2,10 +2,14 @@
 import json
 from pathlib import Path
 
+from .filetypes import PRESETS
+
 DEFAULTS = {
     "workers": 4,
     "chunk_mb": 4,
     "exclusions": ["Thumbs.db", "desktop.ini", "$RECYCLE.BIN", "System Volume Information", "*.tmp"],
+    "presets": PRESETS,   # editable: name -> comma-separated wildcards
+    "scan_include": [],     # only list/hash these presets or masks; [] = everything
     "min_size": 0,          # bytes, 0 = no minimum
     "max_size": 0,          # bytes, 0 = no maximum
     "margin_pct": 2.0,

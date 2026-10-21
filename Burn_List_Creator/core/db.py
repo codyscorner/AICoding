@@ -42,6 +42,7 @@ CREATE TABLE scan_errors (
 
 CREATE TABLE discs (
     id INTEGER PRIMARY KEY, label TEXT NOT NULL, media TEXT, created TEXT,
+    kind TEXT NOT NULL DEFAULT 'Archive',      -- disc set: Videos / Pictures / Documents / Archive ...
     status TEXT NOT NULL DEFAULT 'planned',
     verified_at TEXT, notes TEXT
 );
@@ -136,6 +137,32 @@ def add_root(conn, path, label=None, priority=100, allow_overlap=False) -> int:
 
 def list_roots(conn):
     return conn.execute("SELECT * FROM roots ORDER BY priority, id").fetchall()
+
+
+# ── discs ─────────────────────────────────────────────────────────────────────
+
+def list_discs(conn):
+    return conn.execute("""
+        SELECT d.*, COUNT(df.hash) AS files, COALESCE(SUM(df.size), 0) AS bytes
+        FROM discs d LEFT JOIN disc_files df ON df.disc_id = d.id
+        GROUP BY d.id ORDER BY d.id""").fetchall()
+
+
+def set_disc_status(conn, disc_id, status) -> None:
+    """planned -> staged -> burned -> verified (the user marks 'burned' by hand)."""
+    if status not in ("planned", "staged", "burned", "verified"):
+        raise ValueError(status)
+    conn.execute("UPDATE discs SET status=? WHERE id=?", (status, disc_id))
+    conn.commit()
+
+
+def delete_disc(conn, disc_id) -> None:
+    """Drop a planned/staged disc (releases its files for the next plan). Burned discs are history."""
+    row = conn.execute("SELECT status FROM discs WHERE id=?", (disc_id,)).fetchone()
+    if row is None or row["status"] in ("burned", "verified"):
+        raise ValueError("only planned or staged discs can be deleted")
+    conn.execute("DELETE FROM discs WHERE id=?", (disc_id,))
+    conn.commit()
 
 
 # ── queries ───────────────────────────────────────────────────────────────────

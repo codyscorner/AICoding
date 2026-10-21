@@ -134,6 +134,7 @@ CREATE TABLE scan_errors (            -- unreadable files, permission, path too 
 
 CREATE TABLE discs (                  -- one row per burned (or planned) disc
     id INTEGER PRIMARY KEY, label TEXT NOT NULL, media TEXT, created TEXT,
+    kind TEXT NOT NULL DEFAULT 'Archive',     -- disc SET: Videos / Images / Documents / Archive ...
     status TEXT NOT NULL DEFAULT 'planned',   -- planned | staged | burned | verified
     verified_at TEXT, notes TEXT
 );
@@ -185,8 +186,21 @@ used in the same-level `WHERE`).
 
 - **Algorithm:** `hashlib.blake2b(digest_size=32)`, 4 MB chunk reads (`readinto` a reusable buffer).
   Store lowercase hex. Put the algorithm name in a `meta` table / settings so it can change later.
-- **Incremental:** for each walked file, if `(size, mtime_ns)` match the DB row, skip hashing and
-  just update `last_seen`. Otherwise (new or changed) re-hash.
+- **Two passes (user design):** *Pass 1 (list)* walks every root and writes one `files` row per full
+  path (`UNIQUE(root_id, relpath)` = a path can never be listed twice); new files get `hash NULL`.
+  *Pass 2 (hash)* then works through the rows with `hash IS NULL`, one file at a time, and fills the
+  hash in. The DB is the work queue, so a cancelled/crashed scan loses nothing: the next scan
+  re-lists cheaply and hashes only what is still NULL. Unhashed rows never reach `file_ranked`.
+- **Incremental:** in pass 1, if `(size, mtime_ns)` match the DB row, keep its hash and just update
+  `last_seen`. If they differ, set `hash = NULL` (the old hash is stale) so pass 2 redoes it.
+- **File-type masks (same convention as FolderSync / File Copy Move Manager):** presets are
+  `name -> comma-separated wildcards` (All Files, Archives, Audio, Code, Data, Documents, Images,
+  Videos, plus "Other" = anything in no preset); a mask is `*.mp4, *.mkv` or bare `mp4, mov`; blank =
+  all files. Presets live in `settings.json` (`presets`) so they can be edited. `scan_include`
+  limits what pass 1 lists/hashes (skip hashing what you'll never burn); the planner filters again
+  with `only`, so one full scan can feed a Videos disc, an Images disc and a Documents disc.
+  Narrowing `scan_include` later marks the no-longer-matching rows missing; widening it brings them
+  back (hashes are kept).
 - **Size pre-filter (optional speed mode, default OFF):** only full-hash files whose size is shared
   with at least one other file. Files with a unique size cannot be duplicates, but they STILL need a
   hash if they are going to be burned/verified — so in this mode hash them lazily at export time.
@@ -216,7 +230,13 @@ Sources tab (drag rows or priority spinbox) — e.g. "Master" first so the burn 
 hash that exists in `disc_files` for a `burned`/`verified` disc. This is what makes incremental
 archives possible.
 
-**Re-planning:** building a plan first deletes any older `planned` discs (and their `disc_files`).
+**Disc sets by file type:** `plan --only Videos` (or any presets/masks) builds a separate set; its
+discs get `kind = Videos` and labels `Videos_<date>_NN`. Re-planning replaces only the `planned`
+discs *of the same kind*, so planning Images never discards an unexported Videos plan. The
+already-archived/staged exclusion is by hash across all kinds, so a file never lands on two discs.
+The type filter is applied to the canonical (kept) copy's file name.
+
+**Re-planning:** building a plan first deletes any older `planned` discs of that kind (and their `disc_files`).
 `staged` discs (exported but not yet marked burned) are *reserved*: their hashes are excluded from
 the new plan by default, so exporting twice never puts the same file on two discs. The Discs tab
 lets the user delete a staged disc to release its files.
@@ -267,7 +287,9 @@ For disc `Archive_2026-10-20_01`:
 - `Archive_..._01\` — **staging folder** with the files copied (default) so the user drags it into
   the burn tool. Copy with progress, MB/s, ETA, cancel. **Hash while copying** (one read pass): the
   copy's BLAKE2b must equal the DB hash. A mismatch means the source changed since the scan —
-  flag it, update that file's row, and don't silently ship it. Check free space on the output
+  flag it, delete the bad copy, leave the disc `planned` (not staged), and don't silently ship it;
+  a rescan refreshes the row. Re-exporting an interrupted disc resumes: files already in the folder
+  with the right hash are kept. Check free space on the output
   drive before starting. The planner reserves a few MB per disc for `MANIFEST.csv`.
 - `Archive_..._01_files.txt` — plain list of source paths to burn.
 - `Archive_..._01_manifest.csv` — `hash, size, disc_path, original_name, source_path`
@@ -294,7 +316,8 @@ marks a disc `burned` manually after burning (button), which is what makes "skip
    Table of duplicate groups (hash short form, copies, size, paths); expanding a group shows every
    copy with the kept one marked. Right-click: open containing folder, copy path, "make this the
    kept copy" (writes a per-hash override table `keep_overrides(hash, file_id)` used by the ranking).
-4. **Burn Set** — choose media, margin, exclusion options → **Build plan**. Shows disc-by-disc
+4. **Burn Set** — choose **file types** (preset dropdown + mask box, same widgets as FolderSync),
+   media, margin, exclusion options → **Build plan**. Shows disc-by-disc
    breakdown (files, GB used, % full), too-large list, totals, and how many duplicates are skipped.
    **Export selected disc / all discs** button with output folder picker.
 5. **Discs** — history of discs (label, media, status, date, file count). Buttons: mark burned,
