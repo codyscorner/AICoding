@@ -5,7 +5,7 @@ content, and builds a **deduplicated, disc-sized burn list** (DVD / DVD-DL / Blu
 archive can be burned with no duplicate files. It never modifies source files and does not burn —
 it stages files and writes lists for Windows' burner / ImgBurn.
 
-**Current version: 0.1.0** (Phases 1-4 of 5: everything works from the GUI; Phase 5 adds disc verify, a Settings dialog and the EXE build). Full spec: [PLAN.md](PLAN.md).
+**Current version: 1.0.1** — all five build phases done (scan, dedupe, plan, export, verify, settings). Full spec: [PLAN.md](PLAN.md).
 
 ## Design in brief
 - All copies stay in the database; only the burn list is deduplicated (a view ranks copies per hash;
@@ -28,6 +28,9 @@ scan resumes. **Duplicates:** see each group of identical files and right-click 
 **Burn Set:** pick file types (e.g. Videos), disc size and an output folder, press Build Plan, then Export;
 each disc becomes a flat staging folder + `MANIFEST.csv` you burn with Windows or ImgBurn. **Discs:** mark a
 disc burned afterwards so the next plan skips its files; build separate Video / Image / Document sets.
+**Verify Disc…** re-reads a burned disc (or the staging folder) against its `MANIFEST.csv`; a clean check of a
+burned disc marks it *verified*. **Settings…** (top right) holds hash workers, ignore patterns, size filters,
+disc/margin/output defaults and the file-type presets.
 
 ## Usage (CLI)
 ```
@@ -52,5 +55,7 @@ Run the tests: `..\.venv\Scripts\python.exe -m pytest -q`
 `P:\Apps\AICoded\Burn List Creator\`, keeps a timestamped `.bak`). Bump the version first.
 
 ## Recent Changes
-### v0.1.0 (in progress)
-- Phases 1-4: full GUI (Sources, Scan, Duplicates, Burn Set, Discs; charcoal theme), database, hasher, two-pass scanner, file-type masks, planner, exporter, CLI, 49 tests, icon. See [CHANGELOG.md](CHANGELOG.md).
+### v1.0.1
+- First release: full GUI (Sources, Scan, Duplicates, Burn Set, Discs; charcoal theme), two-pass scanner, file-type
+  masks, planner, exporter, **verify disc**, **settings dialog**, long-path support, CLI, 66 tests, icon, EXE build.
+  Tested on a real 14.8 GB / 11,441-file picture folder (found + fixed a junk-timestamp crash). See [CHANGELOG.md](CHANGELOG.md).

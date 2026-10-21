@@ -98,7 +98,8 @@ class ScanTab(QWidget):
         # ── left column: what to scan
         self.mask = MaskPicker(cfg.get("scan_mask", ""),
                                "Comma-separated wildcards — *.mp4, *.mov — or just mp4, mov. Blank = all files. "
-                               "Only matching files are listed and hashed, so you can skip what you'll never burn.")
+                               "Only matching files are listed and hashed, so you can skip what you'll never burn.",
+                               cfg.get("presets"))
         types = QGroupBox("File types")
         QVBoxLayout(types).addWidget(self.mask)
 
@@ -181,6 +182,11 @@ class ScanTab(QWidget):
 
     def is_running(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
+
+    def reload_from_cfg(self) -> None:
+        """After the Settings dialog: new worker default and preset list."""
+        self.workers.setValue(int(self.cfg.get("workers", 4)))
+        self.mask.set_presets(self.cfg.get("presets"))
 
     def set_locked(self, locked: bool) -> None:
         """Another job (an export) owns the files: don't let a scan start."""

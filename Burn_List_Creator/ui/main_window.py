@@ -1,6 +1,7 @@
 """Main window: Sources, Scan, Duplicates, Burn Set, Discs tabs + status bar."""
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QLabel, QMainWindow, QMessageBox, QTabWidget
+from PyQt6.QtWidgets import QLabel, QMainWindow, QMessageBox, QPushButton, QTabWidget
 
 from core import db, settings
 from core.paths import bundle_dir
@@ -8,6 +9,7 @@ from .burnset_tab import BurnSetTab
 from .discs_tab import DiscsTab
 from .dupes_tab import DupesTab
 from .scan_tab import ScanTab
+from .settings_dialog import SettingsDialog
 from .sources_tab import SourcesTab
 from .theme import dot
 from .widgets import human_bytes
@@ -37,6 +39,9 @@ class MainWindow(QMainWindow):
                         (self.burn, "Burn Set"), (self.discs, "Discs")]:
             self.tabs.addTab(w, name)
         self.setCentralWidget(self.tabs)
+        self.btn_settings = QPushButton("Settings…")
+        self.btn_settings.clicked.connect(self.open_settings)
+        self.tabs.setCornerWidget(self.btn_settings, Qt.Corner.TopRightCorner)
 
         self.footer = QLabel()
         self.footer.setTextFormat(self.footer.textFormat().RichText)
@@ -65,6 +70,17 @@ class MainWindow(QMainWindow):
             self.dupes.refresh()
         elif w is self.discs:
             self.discs.refresh()
+
+    def open_settings(self) -> None:
+        if self.scan.is_running() or self.burn.is_exporting():
+            QMessageBox.information(self, "Settings", "Finish or cancel the running scan/export first.")
+            return
+        dlg = SettingsDialog(self.cfg, self)
+        if dlg.exec():
+            self.save_cfg()
+            self.scan.reload_from_cfg()
+            self.burn.reload_from_cfg()
+            self.statusBar().showMessage("Settings saved", 4000)
 
     def save_cfg(self) -> None:
         try:

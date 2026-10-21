@@ -23,6 +23,14 @@ from .hasher import CHUNK, Cancelled, hash_file
 from .paths import long_path
 
 BATCH = 500
+_INT64_MIN, _INT64_MAX = -(2 ** 63), 2 ** 63 - 1
+
+
+def _db_ns(ns: int):
+    """The timestamp as SQLite can store it, or None if it can't. Windows allows dates up to the year
+    ~30800 (and from 1601) but SQLite integers stop at 2262: a photo with a junk 'max' timestamp used to
+    crash the whole scan. None means "junk date": _inventory substitutes the current date."""
+    return ns if _INT64_MIN <= ns <= _INT64_MAX else None
 
 
 @dataclass
@@ -114,7 +122,7 @@ class Scanner:
                                     continue
                                 if self.max_size and st.st_size > self.max_size:
                                     continue
-                                entries.append((rel, st.st_size, st.st_mtime_ns))
+                                entries.append((rel, st.st_size, _db_ns(st.st_mtime_ns)))
                                 if self._walk_ctx and len(entries) % 1000 == 0:      # live count while listing
                                     prog, t0, base = self._walk_ctx
                                     prog.files_total, self._current = base + len(entries), rel
@@ -128,18 +136,23 @@ class Scanner:
 
     def _inventory(self, conn, scan_id, rid, entries) -> None:
         """One row per path. New -> insert (hash NULL). Unchanged -> touch last_seen, keep hash.
-        Changed (size/mtime differ) -> drop the now-stale hash so pass 2 redoes it."""
+        Changed (size/mtime differ) -> drop the now-stale hash so pass 2 redoes it.
+        A file whose real timestamp SQLite can't store (mtime None) is stored with the date it was first
+        listed; afterwards it counts as unchanged while its size is unchanged (writing a file resets its
+        timestamp, so a still-junk date means untouched) - otherwise it would be re-hashed every scan."""
         existing = {r["relpath"]: r for r in conn.execute(
             "SELECT id, relpath, size, mtime_ns FROM files WHERE root_id = ?", (rid,))}
         new, touch, changed = [], [], []
+        now_ns = time.time_ns()
         for rel, size, mtime in entries:
             row = existing.get(rel)
+            stored = now_ns if mtime is None else mtime
             if row is None:
-                new.append((rid, rel, size, mtime, scan_id))
-            elif row["size"] == size and row["mtime_ns"] == mtime:
+                new.append((rid, rel, size, stored, scan_id))
+            elif row["size"] == size and (mtime is None or row["mtime_ns"] == mtime):
                 touch.append((scan_id, row["id"]))
             else:
-                changed.append((size, mtime, scan_id, row["id"]))
+                changed.append((size, stored, scan_id, row["id"]))
         for i in range(0, len(new), BATCH):
             conn.executemany("INSERT INTO files(root_id, relpath, size, mtime_ns, last_seen) VALUES (?,?,?,?,?)",
                              new[i:i + BATCH])

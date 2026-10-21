@@ -62,7 +62,8 @@ class BurnSetTab(QWidget):
         # ── left column: what goes on the discs
         self.mask = MaskPicker(cfg.get("burn_mask", ""),
                                "Only matching files go into this plan. Make one set per type: plan Videos, "
-                               "export it, then plan Images, then Documents. Blank = everything.")
+                               "export it, then plan Images, then Documents. Blank = everything.",
+                               cfg.get("presets"))
         types = QGroupBox("File types")
         QVBoxLayout(types).addWidget(self.mask)
 
@@ -189,6 +190,16 @@ class BurnSetTab(QWidget):
         self._update_buttons()
 
     # ── helpers ───────────────────────────────────────────────────────────────
+
+    def reload_from_cfg(self) -> None:
+        """After the Settings dialog: new default disc size / margin / output folder / preset list."""
+        self.media.setCurrentIndex(max(self.media.findData(self.cfg.get("media", "BD-25")), 0))
+        self.custom.setValue(float(self.cfg.get("custom_gb", 25.0)))
+        self.margin.setValue(float(self.cfg.get("margin_pct", 2.0)))
+        self.chk_burned.setChecked(bool(self.cfg.get("exclude_burned", True)))
+        self.chk_staged.setChecked(bool(self.cfg.get("reserve_staged", True)))
+        self.out.setText(self.cfg.get("output_dir", ""))
+        self.mask.set_presets(self.cfg.get("presets"))
 
     def _media_changed(self) -> None:
         self.custom.setEnabled(self.media.currentData() == media.CUSTOM)

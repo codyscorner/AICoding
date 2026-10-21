@@ -104,13 +104,12 @@ class Tile(QFrame):
 class MaskPicker(QWidget):
     """File-type mask line + preset dropdown, same convention as FolderSync / File Copy Move Manager."""
 
-    def __init__(self, text="", hint="", parent=None):
+    def __init__(self, text="", hint="", presets=None, parent=None):
         super().__init__(parent)
+        self._presets = dict(presets or PRESETS)
         self.preset = QComboBox()
-        self.preset.addItem("Presets…")
-        self.preset.addItems(list(PRESETS))
-        self.preset.addItem("Other")
         self.preset.activated.connect(self._chosen)
+        self._fill_presets()
         self.edit = QLineEdit(text)
         self.edit.setPlaceholderText("e.g.  *.mp4, *.mkv   or leave blank for all files")
         note = QLabel(hint or "Comma-separated wildcards — *.mp4, *.mov — or just mp4, mov. Blank = all files.")
@@ -128,10 +127,21 @@ class MaskPicker(QWidget):
         lay.addWidget(self.edit)
         lay.addWidget(note)
 
+    def _fill_presets(self) -> None:
+        self.preset.clear()
+        self.preset.addItem("Presets…")
+        self.preset.addItems(list(self._presets))
+        self.preset.addItem("Other")
+
+    def set_presets(self, presets: dict) -> None:
+        """Called after the Settings dialog edits the preset list."""
+        self._presets = dict(presets or PRESETS)
+        self._fill_presets()
+
     def _chosen(self, idx: int) -> None:
         name = self.preset.itemText(idx)
         if idx > 0:
-            self.edit.setText("" if name == "All Files" else ("Other" if name == "Other" else PRESETS[name]))
+            self.edit.setText("" if name == "All Files" else ("Other" if name == "Other" else self._presets.get(name, "")))
         self.preset.setCurrentIndex(0)
 
     def text(self) -> str:

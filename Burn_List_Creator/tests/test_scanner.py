@@ -161,6 +161,39 @@ def test_cancel_leaves_consistent_db_and_resumes(env, monkeypatch):
     assert conn.execute("SELECT COUNT(*) FROM files WHERE hash IS NULL").fetchone()[0] == 0
 
 
+def test_junk_timestamps_do_not_crash_the_scan(env):
+    """Real data: B:\\Pictures had JPGs stamped with the max Windows FILETIME (year ~30800), which overflowed
+    SQLite's 64-bit integer and killed the whole scan."""
+    tmp, dbp, conn = env
+    r = tmp / "junk"
+    write(r / "future.jpg", b"F" * 100)
+    write(r / "ancient.jpg", b"A" * 100)
+    write(r / "normal.jpg", b"N" * 100)
+    try:
+        os.utime(r / "future.jpg", ns=(0, 910_692_730_085 * 10**9))      # year ~30800
+        os.utime(r / "ancient.jpg", ns=(0, -11_644_473_600 * 10**9))      # 1601-01-01
+    except (OverflowError, OSError, ValueError):
+        pytest.skip("this OS/Python can't set such timestamps")
+    db.add_root(conn, r)
+    res = scan(dbp)
+    assert res.files_seen == 3 and res.files_hashed == 3 and res.errors == 0
+    assert db.summary(conn)["total_files"] == 3
+    # junk dates are stored as "now" (user's rule), so the copy on a disc gets a sane date, not 2262
+    import time
+    for row in conn.execute("SELECT mtime_ns FROM files WHERE relpath IN ('future.jpg','ancient.jpg')"):
+        assert abs(row["mtime_ns"] - time.time_ns()) < 5 * 60 * 10**9
+    first = {r["relpath"]: r["mtime_ns"] for r in conn.execute("SELECT relpath, mtime_ns FROM files")}
+    assert scan(dbp).files_hashed == 0                                   # no endless rehash: "now" is not recomputed
+    assert {r["relpath"]: r["mtime_ns"] for r in conn.execute("SELECT relpath, mtime_ns FROM files")} == first
+    # a real change is still noticed: different size, date still junk
+    write(r / "future.jpg", b"F" * 250)
+    os.utime(r / "future.jpg", ns=(0, 910_692_730_085 * 10**9))
+    assert scan(dbp).files_hashed == 1
+    # and a file whose date later becomes normal (it was rewritten) is re-hashed once
+    write(r / "ancient.jpg", b"A" * 100)
+    assert scan(dbp).files_hashed == 1 and scan(dbp).files_hashed == 0
+
+
 def test_each_path_listed_once(env):
     tmp, dbp, conn = env
     make_two_roots(env)

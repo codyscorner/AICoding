@@ -1,4 +1,5 @@
 """SQLite connection, schema, migrations (PRAGMA user_version) and queries."""
+import datetime
 import os
 import sqlite3
 
@@ -193,6 +194,15 @@ def set_disc_status(conn, disc_id, status) -> None:
     if status not in ("planned", "staged", "burned", "verified"):
         raise ValueError(status)
     conn.execute("UPDATE discs SET status=? WHERE id=?", (status, disc_id))
+    conn.commit()
+
+
+def mark_verified(conn, disc_id) -> None:
+    """A burned disc whose contents re-hashed clean: status -> verified, verified_at stamped."""
+    cur = conn.execute("UPDATE discs SET status='verified', verified_at=? WHERE id=?",
+                       (datetime.datetime.now().isoformat(timespec="seconds"), disc_id))
+    if cur.rowcount == 0:
+        raise ValueError(f"no disc {disc_id}")
     conn.commit()
 
 

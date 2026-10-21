@@ -1,6 +1,32 @@
 # Changelog
 
-## v0.1.0 (in progress)
+## v1.0.1
+- **Junk file dates** (user's rule): a file whose timestamp SQLite can't store (e.g. the max Windows date, year
+  ~30800, on 3 pictures in B:\Pictures) is recorded with the **current date** the first time it is listed, so it
+  works and its copy on a disc gets a sane date. It then counts as unchanged while its size is unchanged, so
+  it is not re-hashed on every scan. Replaces the v1.0.0 clamp (which would have dated copies 2262).
+- Verified on a real library (B:\Pictures, 11,441 files / 15.9 GB across 10 top-level folders, 6 levels deep):
+  scan 1m58s at ~150 MB/s, 810 duplicate copies found (1.71 GB), the whole de-duplicated library (14.19 GB)
+  fits on one BD-25, a 1 GB test disc exported + verified clean, and tampering was detected.
+
+## v1.0.0
+- **Phase 5 — verify, settings, polish, first EXE:**
+  - **Verify Disc…** (Discs tab): re-reads every file on a mounted disc or staging folder and compares it with
+    the disc's `MANIFEST.csv` (and with the database, so the wrong disc can't pass). Reports MISSING /
+    DAMAGED / extra files, with progress, MB/s and Cancel on a worker thread. A clean check of a *burned* disc
+    marks it `verified` (+ timestamp); checking the staging folder before burning changes nothing.
+  - **Settings…** (button in the tab bar): hash workers, chunk size, never-list patterns, min/max file size,
+    default disc / margin / output folder, skip-burned / skip-staged defaults, and an editable list of
+    file-type presets (`Name = *.ext, *.ext`). Two-column layout, validated before saving.
+  - **Long paths:** end-to-end test (scan -> plan -> export -> verify) over paths past 260 characters and a
+    255-character file name; everything already went through `long_path()`.
+  - **Bug found with real data (B:\Pictures, 11,441 files / 14.8 GB):** files stamped with the maximum Windows
+    timestamp (year ~30800) overflowed SQLite's 64-bit integer and crashed the whole scan (fixed in 1.0.1).
+  - `build_burnlist.bat [nopause]` rewritten: runs the tests, builds with the shared `.venv`, deploys to
+    `P:\Apps\AICoded\Burn List Creator\`, keeps a timestamped `.bak`, returns a proper exit code.
+  - 66 tests.
+
+## v0.1.0 (development phases, never released)
 - **Phase 4 — Duplicates, Burn Set, Discs tabs:**
   - **Duplicates:** summary tiles (files scanned, unique, duplicate copies, space freed), expandable groups
     loaded on demand (top 5,000 by reclaimable space), type-to-filter (name/folder/hash), sortable;

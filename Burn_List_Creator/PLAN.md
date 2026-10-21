@@ -5,6 +5,9 @@ SQLite database, finds duplicates by content, and produces a **deduplicated burn
 into disc-sized sets (DVD / DVD-DL / Blu-ray / BD-DL) so an archive can be burned with no
 duplicate files.
 
+**Status (2026-10-20): all five phases built; v1.0.1 EXE deployed.** Still untested: a real disc burn (no burner
+attached) and verifying an actual optical disc. Verified on a real 15.9 GB / 11,441-file library (B:\Pictures).
+
 Feed this file to VS Code / Claude Code as the build spec. Build phase by phase; each phase
 ends with something runnable and an acceptance check.
 

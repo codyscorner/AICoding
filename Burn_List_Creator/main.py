@@ -3,7 +3,7 @@ import sys
 
 from core import db
 
-VERSION = "0.1.0"
+VERSION = "1.0.1"
 APP_NAME = "Burn List Creator"
 
 
