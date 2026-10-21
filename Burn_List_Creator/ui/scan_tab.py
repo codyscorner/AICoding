@@ -2,13 +2,13 @@
 import time
 
 from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtWidgets import (QComboBox, QDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+from PyQt6.QtWidgets import (QComboBox, QDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
                              QWidget, QHeaderView)
 
 from core import db
-from core.filetypes import PRESETS
 from core.scanner import Scanner
+from .tables import MaskPicker
 from .theme import dot
 from .widgets import ElidedLabel, fmt_dur, human_bytes
 
@@ -96,28 +96,11 @@ class ScanTab(QWidget):
         top.addWidget(self.btn_errors)
 
         # ── left column: what to scan
-        self.preset = QComboBox()
-        self.preset.addItem("Presets…")
-        self.preset.addItems([k for k in PRESETS])
-        self.preset.addItem("Other")
-        self.preset.activated.connect(self._preset_chosen)
-        self.mask = QLineEdit(cfg.get("scan_mask", ""))
-        self.mask.setPlaceholderText("e.g.  *.mp4, *.mkv   or leave blank for all files")
-        mask_hint = QLabel("Comma-separated wildcards — *.mp4, *.mov — or just mp4, mov. Blank = all files. "
-                           "Only matching files are listed and hashed, so you can skip what you'll never burn.")
-        mask_hint.setObjectName("dim")
-        mask_hint.setWordWrap(True)
+        self.mask = MaskPicker(cfg.get("scan_mask", ""),
+                               "Comma-separated wildcards — *.mp4, *.mov — or just mp4, mov. Blank = all files. "
+                               "Only matching files are listed and hashed, so you can skip what you'll never burn.")
         types = QGroupBox("File types")
-        tl = QVBoxLayout(types)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("File mask:"))
-        row.addSpacing(8)
-        row.addWidget(QLabel("Presets:"))
-        row.addWidget(self.preset)
-        row.addStretch(1)
-        tl.addLayout(row)
-        tl.addWidget(self.mask)
-        tl.addWidget(mask_hint)
+        QVBoxLayout(types).addWidget(self.mask)
 
         self.workers = QSpinBox()
         self.workers.setRange(1, 32)
@@ -199,6 +182,11 @@ class ScanTab(QWidget):
     def is_running(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
 
+    def set_locked(self, locked: bool) -> None:
+        """Another job (an export) owns the files: don't let a scan start."""
+        self._locked = locked
+        self.btn_start.setEnabled(not locked and not self.is_running())
+
     def reload_roots(self) -> None:
         keep = self.root_combo.currentData()
         self.root_combo.clear()
@@ -207,12 +195,6 @@ class ScanTab(QWidget):
             self.root_combo.addItem(f"{r['label'] or r['path']}   ({r['path']})", r["id"])
         i = self.root_combo.findData(keep)
         self.root_combo.setCurrentIndex(max(i, 0))
-
-    def _preset_chosen(self, idx: int) -> None:
-        name = self.preset.itemText(idx)
-        if idx > 0:
-            self.mask.setText("" if name == "All Files" else ("Other" if name == "Other" else PRESETS[name]))
-        self.preset.setCurrentIndex(0)
 
     def _show_last_scan(self) -> None:
         row = self.conn.execute("""SELECT * FROM scans WHERE finished IS NOT NULL ORDER BY id DESC LIMIT 1""").fetchone()
@@ -234,9 +216,9 @@ class ScanTab(QWidget):
         self.btn_errors.setEnabled(n > 0)
 
     def _set_running(self, running: bool) -> None:
-        self.btn_start.setEnabled(not running)
+        self.btn_start.setEnabled(not running and not getattr(self, "_locked", False))
         self.btn_cancel.setEnabled(running)
-        for w in (self.root_combo, self.mask, self.preset, self.workers):
+        for w in (self.root_combo, self.mask, self.workers):
             w.setEnabled(not running)
         self.scanningChanged.emit(running)
         self.tick.start() if running else self.tick.stop()
@@ -249,7 +231,7 @@ class ScanTab(QWidget):
         if not any(r["enabled"] for r in db.list_roots(self.conn)):
             self.status.setText(dot("warn", "Nothing to scan — add (and enable) a source folder on the Sources tab"))
             return
-        self.cfg["scan_mask"] = self.mask.text().strip()
+        self.cfg["scan_mask"] = self.mask.text()
         self.cfg["workers"] = self.workers.value()
         self.save_cfg()
         run_cfg = dict(self.cfg)

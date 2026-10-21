@@ -81,6 +81,8 @@ def export_disc(conn, disc_id, out_dir, cancel: threading.Event | None = None, p
     folder = os.path.join(out_dir, label)
     os.makedirs(long_path(folder), exist_ok=True)
     res = ExportResult(disc_id, label, folder)
+    conn.execute("UPDATE discs SET folder=? WHERE id=?", (folder, disc_id))
+    conn.commit()
     cancel = cancel or threading.Event()
 
     prog = ExportProgress(label, len(rows), 0, total)

@@ -78,11 +78,18 @@ QHeaderView::section {{ background: {C['card']}; color: {C['fg']}; padding: 7px 
     border-right: 1px solid {C['line']}; border-bottom: 2px solid {C['border']}; font-weight: 600; }}
 QTableCornerButton::section {{ background: {C['card']}; border: none; }}
 
+QFrame#tile {{ background: {C['bg_mid']}; border: 1px solid {C['line']}; border-top: 2px solid {C['accent']};
+    border-radius: 8px; }}
+QLabel#tilevalue {{ color: {C['fg']}; font-size: 20pt; font-weight: 700; }}
+QTreeWidget {{ background: {C['bg_mid']}; alternate-background-color: #22242b; color: {C['fg']};
+    border: 1px solid {C['line']}; border-radius: 6px; outline: 0;
+    selection-background-color: {C['accent_lo']}; selection-color: {C['fg']}; }}
+QTreeWidget::item {{ padding: 3px 4px; }}
 QProgressBar {{ background: {C['bg']}; border: 1px solid {C['border']}; border-radius: 6px; height: 20px;
     text-align: center; color: {C['fg']}; }}
 QProgressBar::chunk {{ background: {C['accent']}; border-radius: 5px; }}
 
-QCheckBox {{ spacing: 8px; }}
+QCheckBox {{ spacing: 8px; background: transparent; }}
 QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {C['border']}; border-radius: 3px; background: {C['bg']}; }}
 QCheckBox::indicator:checked {{ background: {C['accent']}; border-color: {C['accent_hi']}; }}
 

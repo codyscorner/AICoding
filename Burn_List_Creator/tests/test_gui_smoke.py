@@ -7,19 +7,11 @@ import pytest
 
 pytest.importorskip("PyQt6")
 from PyQt6.QtCore import QEventLoop, QTimer, Qt
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QMessageBox
 
 from core import db
-from ui import theme
 from ui.main_window import MainWindow
 from ui.sources_tab import ID
-
-
-@pytest.fixture(scope="module")
-def app():
-    a = QApplication.instance() or QApplication([])
-    theme.apply(a)
-    return a
 
 
 @pytest.fixture
@@ -46,8 +38,10 @@ def wait_for_scan(win, timeout_ms=20000):
     win.scan.scanFinished.disconnect(loop.quit)
 
 
-def test_window_builds_with_two_tabs(win):
-    assert win.tabs.count() == 2 and win.tabs.tabText(0) == "Sources" and win.windowTitle().endswith("vtest")
+def test_window_builds_with_all_tabs(win):
+    assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == \
+        ["Sources", "Scan", "Duplicates", "Burn Set", "Discs"]
+    assert win.windowTitle().endswith("vtest")
     assert win.scan.btn_start.isEnabled() and not win.scan.btn_cancel.isEnabled()
 
 
@@ -71,8 +65,8 @@ def test_file_mask_limits_scan_and_is_remembered(win):
     wait_for_scan(win)
     assert db.summary(win.conn)["total_files"] == 1
     assert win.cfg["scan_mask"] == "mp4" and (win.src_path.parent / "settings.json").exists()
-    win.scan._preset_chosen(win.scan.preset.findText("Videos"))
-    assert "*.mp4" in win.scan.mask.text() and win.scan.preset.currentIndex() == 0
+    win.scan.mask._chosen(win.scan.mask.preset.findText("Videos"))
+    assert "*.mp4" in win.scan.mask.text() and win.scan.mask.preset.currentIndex() == 0
 
 
 def test_cancel_stops_cleanly(win, monkeypatch):

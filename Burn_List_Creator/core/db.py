@@ -76,7 +76,11 @@ LEFT JOIN keep_overrides k ON k.hash = f.hash
 WHERE f.hash IS NOT NULL AND f.missing = 0 AND r.enabled = 1;
 """
 
-MIGRATIONS = [SCHEMA_V1]      # index i upgrades user_version i -> i+1
+SCHEMA_V2 = """
+ALTER TABLE discs ADD COLUMN folder TEXT;      -- where the disc was staged (Open Folder button)
+"""
+
+MIGRATIONS = [SCHEMA_V1, SCHEMA_V2]      # index i upgrades user_version i -> i+1
 
 
 def check_sqlite() -> None:
@@ -215,18 +219,50 @@ def summary(conn) -> dict:
             "reclaimable_bytes": row["reclaimable"]}
 
 
-def duplicate_groups(conn):
-    """One row per hash with more than one copy (largest reclaimable first)."""
-    return conn.execute("""
-        SELECT hash, size, copies, size * (copies - 1) AS reclaimable
-        FROM file_ranked WHERE dup_rank = 1 AND copies > 1
-        ORDER BY reclaimable DESC, hash""").fetchall()
+def _like(text: str) -> str:
+    esc = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")      # LIKE ... ESCAPE '\'
+    return f"%{esc}%"
+
+
+def duplicate_groups(conn, text=None, limit=None):
+    """One row per hash with more than one copy, largest reclaimable first. `text` keeps only
+    groups where any copy's path (or the hash) contains it; `kept_*` describe the kept copy."""
+    where, args = "", []
+    if text:
+        where = r"""AND hash IN (SELECT hash FROM file_ranked
+                                 WHERE relpath LIKE ? ESCAPE '\' OR root_path LIKE ? ESCAPE '\' OR hash LIKE ? ESCAPE '\')"""
+        args = [_like(text)] * 3
+    sql = f"""SELECT hash, size, copies, size * (copies - 1) AS reclaimable,
+                     relpath AS kept_relpath, root_path AS kept_root
+              FROM file_ranked WHERE dup_rank = 1 AND copies > 1 {where}
+              ORDER BY reclaimable DESC, hash"""
+    if limit:
+        sql += " LIMIT ?"
+        args.append(int(limit))
+    return conn.execute(sql, args).fetchall()
 
 
 def group_members(conn, hash_):
+    """Every present copy of a hash, kept one first; is_override = the user picked it."""
     return conn.execute("""
-        SELECT id, root_path, relpath, size, mtime_ns, dup_rank
-        FROM file_ranked WHERE hash = ? ORDER BY dup_rank""", (hash_,)).fetchall()
+        SELECT f.id, f.root_path, f.relpath, f.size, f.mtime_ns, f.dup_rank, f.root_id,
+               ro.label AS root_label, COALESCE(k.file_id = f.id, 0) AS is_override
+        FROM file_ranked f JOIN roots ro ON ro.id = f.root_id
+        LEFT JOIN keep_overrides k ON k.hash = f.hash
+        WHERE f.hash = ? ORDER BY f.dup_rank""", (hash_,)).fetchall()
+
+
+def disc_file_list(conn, disc_id):
+    """What is (planned to be) on a disc: flat disc name, size, source path."""
+    return conn.execute("""
+        SELECT df.disc_path, df.size, df.hash, r.path AS root_path, f.relpath
+        FROM disc_files df LEFT JOIN files f ON f.id = df.file_id LEFT JOIN roots r ON r.id = f.root_id
+        WHERE df.disc_id = ? ORDER BY lower(df.disc_path)""", (disc_id,)).fetchall()
+
+
+def clear_keep_override(conn, hash_) -> None:
+    conn.execute("DELETE FROM keep_overrides WHERE hash = ?", (hash_,))
+    conn.commit()
 
 
 def set_keep_override(conn, hash_, file_id) -> None:

@@ -1,9 +1,12 @@
-"""Main window: tabs + status bar. Phase 3 ships Sources and Scan; Phase 4 adds the rest."""
+"""Main window: Sources, Scan, Duplicates, Burn Set, Discs tabs + status bar."""
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from core import db, settings
 from core.paths import bundle_dir
+from .burnset_tab import BurnSetTab
+from .discs_tab import DiscsTab
+from .dupes_tab import DupesTab
 from .scan_tab import ScanTab
 from .sources_tab import SourcesTab
 from .theme import dot
@@ -21,26 +24,47 @@ class MainWindow(QMainWindow):
         icon = bundle_dir() / "app_icon.ico"
         if icon.exists():
             self.setWindowIcon(QIcon(str(icon)))
-        self.resize(1180, 760)
-        self.setMinimumSize(900, 600)
+        self.resize(1280, 800)
+        self.setMinimumSize(980, 640)
 
         self.sources = SourcesTab(self.conn)
         self.scan = ScanTab(self.conn, db_path, self.cfg, self.save_cfg)
+        self.dupes = DupesTab(self.conn)
+        self.burn = BurnSetTab(self.conn, db_path, self.cfg, self.save_cfg)
+        self.discs = DiscsTab(self.conn)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.sources, "Sources")
-        self.tabs.addTab(self.scan, "Scan")
+        for w, name in [(self.sources, "Sources"), (self.scan, "Scan"), (self.dupes, "Duplicates"),
+                        (self.burn, "Burn Set"), (self.discs, "Discs")]:
+            self.tabs.addTab(w, name)
         self.setCentralWidget(self.tabs)
 
         self.footer = QLabel()
         self.footer.setTextFormat(self.footer.textFormat().RichText)
         self.statusBar().addPermanentWidget(self.footer)
 
+        # sources -> scan list; scanning locks editing and planning; exporting locks scanning
         self.sources.rootsChanged.connect(self.scan.reload_roots)
         self.sources.rootsChanged.connect(self.refresh_footer)
         self.scan.scanningChanged.connect(self.sources.set_busy)
+        self.scan.scanningChanged.connect(self.burn.set_busy)
+        self.burn.exportingChanged.connect(self.scan.set_locked)
+        self.burn.exportingChanged.connect(self.sources.set_busy)
         self.scan.scanFinished.connect(self.sources.reload)
+        self.scan.scanFinished.connect(self.dupes.refresh)
         self.scan.scanFinished.connect(self.refresh_footer)
+        self.dupes.keepChanged.connect(self.refresh_footer)
+        self.burn.discsChanged.connect(self.discs.refresh)
+        self.discs.discsChanged.connect(self.burn.refresh_table)
+        self.discs.discsChanged.connect(self.refresh_footer)
+        self.tabs.currentChanged.connect(self._tab_shown)
         self.refresh_footer()
+
+    def _tab_shown(self, idx: int) -> None:
+        w = self.tabs.widget(idx)
+        if w is self.dupes:
+            self.dupes.refresh()
+        elif w is self.discs:
+            self.discs.refresh()
 
     def save_cfg(self) -> None:
         try:
@@ -60,12 +84,15 @@ class MainWindow(QMainWindow):
                             else dot("ok", text))
 
     def closeEvent(self, event):                      # noqa: N802
-        if self.scan.is_running():
-            if QMessageBox.question(self, "Scan running",
-                                    "A scan is still running. Stop it and quit?\n\nProgress is saved; "
-                                    "the next scan resumes.") != QMessageBox.StandardButton.Yes:
+        busy = self.scan.is_running() or self.burn.is_exporting()
+        if busy:
+            what = "scan" if self.scan.is_running() else "export"
+            if QMessageBox.question(self, f"{what.title()} running",
+                                    f"A {what} is still running. Stop it and quit?\n\nProgress is saved; "
+                                    "you can resume next time.") != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
             self.scan.shutdown()
+            self.burn.shutdown()
         self.conn.close()
         event.accept()

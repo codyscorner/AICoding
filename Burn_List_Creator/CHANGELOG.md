@@ -1,6 +1,22 @@
 # Changelog
 
 ## v0.1.0 (in progress)
+- **Phase 4 — Duplicates, Burn Set, Discs tabs:**
+  - **Duplicates:** summary tiles (files scanned, unique, duplicate copies, space freed), expandable groups
+    loaded on demand (top 5,000 by reclaimable space), type-to-filter (name/folder/hash), sortable;
+    right-click a copy -> *Make this the kept copy* (saved in `keep_overrides`) / *Use the automatic choice* /
+    *Open containing folder* / *Copy path*.
+  - **Burn Set:** file-type mask + presets, disc size (DVD-5/9, BD-25/50, Custom GB), safety margin,
+    skip-burned / skip-staged options, output folder; **Build Plan** saves it as `planned` discs and shows the
+    disc-by-disc breakdown, the files on the selected disc and a "too large for one disc" list;
+    **Export Selected / All Discs** run on a worker thread with progress, MB/s, ETA and Cancel.
+  - **Discs:** history of every disc (set, media, status, files, size, created, staged-in folder), *Mark
+    Burned* (with confirmation), *Not Burned (undo)*, *Open Folder*, *Delete Plan* (planned/staged only);
+    sortable + filter + file list of the selected disc.
+  - Scans and exports lock each other out; closing mid-job asks first.
+  - DB migration v2: `discs.folder`. Shared `ui/tables.py` (table model, tiles, mask picker).
+  - 49 tests incl. the full UI workflow (scan -> dupes -> keep override -> plan -> export -> mark burned
+    -> next plan skips those files).
 - **Phase 3 — GUI shell:** dark charcoal theme with ember-orange accent (`ui/theme.py`); **Sources** tab
   (add folder / add drive menu, remove, priority up/down + inline edit, enabled checkbox, per-source
   Files / Unhashed / Size, sortable columns, type-to-filter); **Scan** tab (Start / Cancel, scan all or
