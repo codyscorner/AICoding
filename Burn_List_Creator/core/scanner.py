@@ -70,6 +70,7 @@ class Scanner:
         self._current = ""
         self._errors: list[tuple] = []          # (root_id, relpath, message)
         self._last_emit = 0.0
+        self._walk_ctx = None
 
     # ── public ────────────────────────────────────────────────────────────────
 
@@ -114,6 +115,10 @@ class Scanner:
                                 if self.max_size and st.st_size > self.max_size:
                                     continue
                                 entries.append((rel, st.st_size, st.st_mtime_ns))
+                                if self._walk_ctx and len(entries) % 1000 == 0:      # live count while listing
+                                    prog, t0, base = self._walk_ctx
+                                    prog.files_total, self._current = base + len(entries), rel
+                                    self._emit(prog, t0)
                         except OSError as ex:
                             self._errors.append((root_id, rel, str(ex)))
             except OSError as ex:
@@ -203,13 +208,16 @@ class Scanner:
                 offline.append(rpath)             # unplugged drive: leave its rows alone
                 continue
             self._emit(prog, t0, force=True)
+            base = prog.files_total
+            self._walk_ctx = (prog, t0, base)
             entries, failed_dirs = self._walk(rid, rpath)
+            self._walk_ctx = None
             if self.cancel.is_set():
                 break
             self._inventory(conn, scan_id, rid, entries)
             self._mark_missing(conn, scan_id, rid, failed_dirs)
             res.files_seen += len(entries)
-            prog.files_total += len(entries)
+            prog.files_total = base + len(entries)
             listed.append(rid)
 
         # pass 2: hash what is still NULL, one listed file at a time

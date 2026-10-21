@@ -5,7 +5,7 @@ content, and builds a **deduplicated, disc-sized burn list** (DVD / DVD-DL / Blu
 archive can be burned with no duplicate files. It never modifies source files and does not burn —
 it stages files and writes lists for Windows' burner / ImgBurn.
 
-**Current version: 0.1.0** (Phases 1-2 of 5: core, planner, exporter + CLI; GUI not built yet). Full spec: [PLAN.md](PLAN.md).
+**Current version: 0.1.0** (Phases 1-3 of 5: core, planner, exporter, CLI, and the GUI shell with Sources + Scan tabs; Duplicates / Burn Set / Discs tabs come in Phase 4). Full spec: [PLAN.md](PLAN.md).
 
 ## Design in brief
 - All copies stay in the database; only the burn list is deduplicated (a view ranks copies per hash;
@@ -19,6 +19,12 @@ it stages files and writes lists for Windows' burner / ImgBurn.
 - File-type masks (Images, Videos, Documents, ... or `*.psd, mp4`) let one scan feed separate
   Video / Picture / Document disc sets.
 - Portable: `settings.json` and `burnlist.db` live next to the EXE (project folder in dev).
+
+## Usage (GUI)
+`python main.py` opens the app (dark charcoal theme). **Sources:** add folders/drives and set their
+priority (lowest number = the copy that gets burned). **Scan:** pick a file-type mask (or a preset like
+Videos/Images) and press Start Scan; progress, MB/s and time left are live, Cancel is safe and the next
+scan resumes. The GUI is Phase 3, so planning/export is still CLI-only until Phase 4.
 
 ## Usage (CLI)
 ```
@@ -44,4 +50,4 @@ Run the tests: `..\.venv\Scripts\python.exe -m pytest -q`
 
 ## Recent Changes
 ### v0.1.0 (in progress)
-- Phases 1-2: database, hasher, two-pass scanner, file-type masks, planner, exporter, CLI, 39 tests, icon. See [CHANGELOG.md](CHANGELOG.md).
+- Phases 1-3: GUI shell (Sources + Scan tabs, charcoal theme), database, hasher, two-pass scanner, file-type masks, planner, exporter, CLI, 45 tests, icon. See [CHANGELOG.md](CHANGELOG.md).

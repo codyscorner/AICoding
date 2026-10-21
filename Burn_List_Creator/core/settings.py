@@ -9,6 +9,7 @@ DEFAULTS = {
     "chunk_mb": 4,
     "exclusions": ["Thumbs.db", "desktop.ini", "$RECYCLE.BIN", "System Volume Information", "*.tmp"],
     "presets": PRESETS,   # editable: name -> comma-separated wildcards
+    "scan_mask": "",        # GUI scan-tab file mask text (blank = all files)
     "scan_include": [],     # only list/hash these presets or masks; [] = everything
     "min_size": 0,          # bytes, 0 = no minimum
     "max_size": 0,          # bytes, 0 = no maximum

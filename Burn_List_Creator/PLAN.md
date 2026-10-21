@@ -39,8 +39,9 @@ ends with something runnable and an acceptance check.
   never overwrite a .bak. New app = also create a Desktop + Start Menu shortcut on first deploy.
 - **Config and DB live next to the EXE** (portable): `settings.json`, `burnlist.db`. Never `%APPDATA%`.
   In dev (not frozen) use the project folder. Resolve with `sys.frozen` / `sys.executable`.
-- **Navy blue theme** by default: copy the `COLORS` palette from the TodoList v1.1.0 app
-  (not on master: `git show feat/todolist-v1.0.1:TodoList/todo.py`, the `COLORS` dict). Do not use purple.
+- **Dark charcoal theme** for this app (user choice 2026-10-20, instead of the repo's usual navy):
+  `ui/theme.py` `COLORS` (bg `#17181c`, ember-orange accent `#ff6a2b` to match the icon), Fusion style
+  (native Windows paints per-cell selection frames). Do not use purple.
 - Status readouts = solid light text with a coloured `●` dot in front, never tinted text.
 - **Fit 1920x1080**: split long forms into two equal columns; verify with an offscreen `grab()`.
 - Every project keeps `README.md` (with a "Recent Changes" section) and `CHANGELOG.md`.

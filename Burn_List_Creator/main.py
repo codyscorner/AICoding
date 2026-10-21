@@ -15,8 +15,8 @@ def main() -> int:
     if "--version" in sys.argv:
         print(f"{APP_NAME} {VERSION}")
         return 0
-    print(f"{APP_NAME} {VERSION}: the GUI arrives in Phase 3. Use:  main.py --cli <add-root|roots|scan|dupes>")
-    return 1
+    from ui.app import run_gui
+    return run_gui(VERSION)
 
 
 if __name__ == "__main__":

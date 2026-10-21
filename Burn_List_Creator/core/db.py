@@ -135,6 +135,42 @@ def add_root(conn, path, label=None, priority=100, allow_overlap=False) -> int:
     return cur.lastrowid
 
 
+def update_root(conn, root_id, **fields) -> None:
+    """Edit label / priority / enabled."""
+    allowed = {"label", "priority", "enabled"}
+    if not fields or not set(fields) <= allowed:
+        raise ValueError(f"can only edit {sorted(allowed)}")
+    conn.execute(f"UPDATE roots SET {', '.join(k + '=?' for k in fields)} WHERE id=?",
+                 (*fields.values(), root_id))
+    conn.commit()
+
+
+def set_priorities(conn, ordered_ids) -> None:
+    """Renumber priorities 10, 20, 30... in the given order (first = preferred kept copy)."""
+    conn.executemany("UPDATE roots SET priority=? WHERE id=?",
+                     [((i + 1) * 10, rid) for i, rid in enumerate(ordered_ids)])
+    conn.commit()
+
+
+def remove_root(conn, root_id) -> None:
+    """Forget a root and its file rows. Refused if any of its files are recorded on a disc
+    (disc history must stay intact) - disable the root instead."""
+    n = conn.execute("""SELECT COUNT(*) FROM disc_files df JOIN files f ON f.id = df.file_id
+                        WHERE f.root_id = ?""", (root_id,)).fetchone()[0]
+    if n:
+        raise ValueError(f"{n} file(s) from this folder are recorded on discs; disable it instead of removing it")
+    conn.execute("DELETE FROM roots WHERE id=?", (root_id,))
+    conn.commit()
+
+
+def root_stats(conn) -> dict:
+    """root_id -> (files listed, still unhashed, bytes), ignoring missing files."""
+    return {r["root_id"]: (r["n"], r["pending"], r["bytes"]) for r in conn.execute("""
+        SELECT root_id, COUNT(*) AS n, COALESCE(SUM(hash IS NULL), 0) AS pending,
+               COALESCE(SUM(size), 0) AS bytes
+        FROM files WHERE missing = 0 GROUP BY root_id""")}
+
+
 def list_roots(conn):
     return conn.execute("SELECT * FROM roots ORDER BY priority, id").fetchall()
 

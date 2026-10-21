@@ -1,6 +1,15 @@
 # Changelog
 
 ## v0.1.0 (in progress)
+- **Phase 3 — GUI shell:** dark charcoal theme with ember-orange accent (`ui/theme.py`); **Sources** tab
+  (add folder / add drive menu, remove, priority up/down + inline edit, enabled checkbox, per-source
+  Files / Unhashed / Size, sortable columns, type-to-filter); **Scan** tab (Start / Cancel, scan all or
+  one source, file-type mask + presets like FolderSync, worker count, live listing count, progress bar,
+  MB/s, time left, elapsed, current file, error count + "View Errors" dialog); scan runs on a
+  `QThread` (progress via `pyqtSignal(object)`, never `int`); Sources locks while scanning; footer
+  summary; single-instance window; taskbar icon identity; remembered mask/worker settings.
+- Scanner emits a live file count while listing a large drive.
+- 45 tests (6 offscreen GUI smoke tests incl. cancel + resume).
 - **Phase 2 — planner + exporter:** `media.py` presets (DVD-5/9, BD-25/50, Custom) with safety margin,
   4 KB per-file overhead and a fixed manifest reserve; `planner.py` (ranking query, exclusions,
   already-burned/staged filter, first-fit-decreasing packing, too-large list, `make_disc_name()`);
