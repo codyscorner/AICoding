@@ -165,3 +165,44 @@ def test_media_capacity():
     assert media.usable_bytes("Custom", 0, 1_000_000_000) == 1_000_000_000 - media.FIXED_RESERVE
     with pytest.raises(ValueError):
         media.usable_bytes("Custom", 0, 0)
+
+
+# ── eligible_summary (the Scan tab's Results section) ────────────────────────
+
+def test_eligible_summary_matches_the_plan(lib):
+    conn, _ = lib
+    e = planner.eligible_summary(conn)
+    assert (e.scanned_files, e.scanned_bytes) == (6, 17100)
+    assert (e.duplicate_files, e.duplicate_bytes) == (1, 3000)
+    assert (e.eligible_files, e.eligible_bytes, e.archived_files) == (5, 14100, 0)
+    assert e.by_type == [("Videos", 2, 9000), ("Images", 2, 5000), ("Documents", 1, 100)]
+    plan = planner.build_plan(conn, "BD-25")                           # the screen must agree with Build Plan
+    assert sum(len(d.files) for d in plan.discs) == e.eligible_files
+    assert sum(d.payload for d in plan.discs) == e.eligible_bytes
+    assert plan.duplicates_skipped == e.duplicate_files
+    assert set(e.discs) == set(media.PRESETS) and all(n == 1 for n, _ in e.discs.values())
+
+
+def test_eligible_summary_drops_files_already_on_discs(lib):
+    conn, _ = lib
+    ids = save_plan(conn, planner.build_plan(conn, "BD-25", only=["Videos"]))
+    e = planner.eligible_summary(conn)
+    assert e.archived_files == 0 and e.eligible_files == 5               # 'planned' is not reserved yet
+    db.set_disc_status(conn, ids[0], "staged")
+    e = planner.eligible_summary(conn)
+    assert (e.archived_files, e.archived_bytes) == (2, 9000) and e.eligible_files == 3
+    assert [t[0] for t in e.by_type] == ["Images", "Documents"]
+    assert planner.eligible_summary(conn, reserve_staged=False).eligible_files == 5
+    db.set_disc_status(conn, ids[0], "burned")
+    assert planner.eligible_summary(conn).eligible_files == 3
+    assert planner.eligible_summary(conn, exclude_burned=False, reserve_staged=False).eligible_files == 5
+
+
+def test_eligible_summary_custom_presets_and_empty_db(lib, tmp_path):
+    conn, _ = lib
+    e = planner.eligible_summary(conn, {"All Files": "*.*", "Clips": "mp4", "Pics": "*.jpg, png"})
+    assert {t[0] for t in e.by_type} == {"Clips", "Pics", "Other"}
+    empty = db.connect(tmp_path / "empty.db")
+    e = planner.eligible_summary(empty)
+    assert e.scanned_files == 0 and e.eligible_files == 0 and e.by_type == [] and e.discs == {}
+    empty.close()

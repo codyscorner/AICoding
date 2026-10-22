@@ -50,6 +50,9 @@ class MainWindow(QMainWindow):
         # sources -> scan list; scanning locks editing and planning; exporting locks scanning
         self.sources.rootsChanged.connect(self.scan.reload_roots)
         self.sources.rootsChanged.connect(self.refresh_footer)
+        self.sources.rootsChanged.connect(self.scan.refresh_results)
+        self.burn.discsChanged.connect(self.scan.refresh_results)       # staged/burned files drop out of "eligible"
+        self.discs.discsChanged.connect(self.scan.refresh_results)
         self.scan.scanningChanged.connect(self.sources.set_busy)
         self.scan.scanningChanged.connect(self.burn.set_busy)
         self.burn.exportingChanged.connect(self.scan.set_locked)

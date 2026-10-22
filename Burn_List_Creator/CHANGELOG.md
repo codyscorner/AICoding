@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.2
+- **Scan tab: Results section** (user request). The empty space under *Hashing* is now **Results — what would be
+  burned**, and the small last-scan line from the window bottom moved into it. It shows: files scanned, duplicate
+  copies left off the discs (count + size), files already on burned/staged discs, **Eligible to burn** (unique
+  files, minus anything already on a disc, with total size), and *Would fill about* — a size-based estimate of how
+  many DVD-5 / DVD-9 / BD-25 / BD-50 that is. Below it a **by-file-type table** (Images, Videos, Documents, … from
+  the Settings presets) so you can see what each separate disc set would hold.
+  The numbers come from `planner.eligible_summary()`, which uses the same rules as Build Plan, and refresh after a
+  scan, when a disc is staged/burned/deleted, when sources are enabled/disabled, and after Settings changes.
+- Fixed: a deferred startup refresh could hit an already-closed database and abort the app if the window was closed
+  in the first instant (found by the new test run; the refresh now ignores a closed database).
+- 70 tests.
+
 ## v1.0.1
 - **Junk file dates** (user's rule): a file whose timestamp SQLite can't store (e.g. the max Windows date, year
   ~30800, on 3 pictures in B:\Pictures) is recorded with the **current date** the first time it is listed, so it

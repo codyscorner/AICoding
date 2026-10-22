@@ -108,6 +108,67 @@ class Plan:
     duplicates_skipped: int = 0                # extra copies never burned
 
 
+def _statuses(exclude_burned: bool, reserve_staged: bool) -> tuple:
+    """Disc statuses whose files a new plan must leave out."""
+    return (("burned", "verified") if exclude_burned else ()) + (("staged",) if reserve_staged else ())
+
+
+@dataclass
+class Eligible:
+    """What a plan would burn *right now*, before any file-type filter or disc size."""
+    scanned_files: int = 0
+    scanned_bytes: int = 0
+    duplicate_files: int = 0          # extra copies that stay off the discs
+    duplicate_bytes: int = 0
+    archived_files: int = 0           # unique files already on a burned/verified/staged disc
+    archived_bytes: int = 0
+    eligible_files: int = 0
+    eligible_bytes: int = 0
+    by_type: list = field(default_factory=list)       # [(type name, files, bytes)] biggest first
+    discs: dict = field(default_factory=dict)         # media name -> (disc count, last disc % full), estimate
+
+
+def eligible_summary(conn, presets=None, exclude_burned=True, reserve_staged=True, margin_pct=2.0) -> Eligible:
+    """Same rules as build_plan (dedupe by hash, skip files already on discs) so the numbers shown on the
+    Scan tab match what Build Plan will produce. Types come from the preset extension lists (first preset
+    that lists the extension wins; anything unlisted is 'Other'). Disc counts are a size-based estimate."""
+    from .filetypes import PRESETS, parse_mask
+    e = Eligible()
+    total = conn.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM file_ranked").fetchone()
+    e.scanned_files, e.scanned_bytes = total[0], total[1]
+    dup = conn.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM file_ranked WHERE dup_rank > 1").fetchone()
+    e.duplicate_files, e.duplicate_bytes = dup[0], dup[1]
+
+    ext_type = {}
+    for name, mask in (presets or PRESETS).items():
+        if name == "All Files":
+            continue
+        for g in parse_mask(mask):
+            if g.startswith("*.") and not any(c in g[2:] for c in "*?[."):
+                ext_type.setdefault(g[2:], name)
+    types: dict = {}
+    rows, _ = _candidates(conn, _statuses(exclude_burned, reserve_staged))
+    for r in rows:
+        if r["archived"]:
+            e.archived_files += 1
+            e.archived_bytes += r["size"]
+            continue
+        e.eligible_files += 1
+        e.eligible_bytes += r["size"]
+        kind = ext_type.get(os.path.splitext(r["relpath"])[1].lstrip(".").lower(), "Other")
+        n, b = types.get(kind, (0, 0))
+        types[kind] = (n + 1, b + r["size"])
+    e.by_type = sorted(((k, n, b) for k, (n, b) in types.items()), key=lambda t: (-t[2], t[0]))
+
+    if e.eligible_files:
+        need = e.eligible_bytes + e.eligible_files * media.PER_FILE_OVERHEAD
+        for name in media.PRESETS:
+            cap = media.usable_bytes(name, margin_pct)
+            count = -(-need // cap)                                      # ceil
+            e.discs[name] = (count, 100.0 * (need - (count - 1) * cap) / cap)
+    return e
+
+
 def _candidates(conn, exclude_statuses):
     marks = ",".join("?" * len(exclude_statuses)) or "''"
     rows = conn.execute(f"""
@@ -126,8 +187,7 @@ def build_plan(conn, media_name="BD-25", margin_pct=2.0, custom_bytes=0,
     """Pure: reads the DB, writes nothing. See save_plan().
     `only` = file-type selection (preset names and/or masks), e.g. ["Videos"]; None = all."""
     capacity = media.usable_bytes(media_name, margin_pct, custom_bytes)
-    statuses = (("burned", "verified") if exclude_burned else ()) + (("staged",) if reserve_staged else ())
-    rows, dupes = _candidates(conn, statuses)
+    rows, dupes = _candidates(conn, _statuses(exclude_burned, reserve_staged))
     plan = Plan(media_name, capacity, kind=kind_label(only), duplicates_skipped=dupes)
     wanted = Matcher(only, presets)
 

@@ -137,3 +137,37 @@ def test_scan_blocks_planning_and_cancel_export(wf):
     assert not wf.burn.btn_build.isEnabled()
     wf.burn.set_busy(False)
     assert wf.burn.btn_build.isEnabled() and not wf.burn.btn_export.isEnabled()     # nothing planned yet
+
+
+def test_scan_tab_results_section(wf, app):
+    s = wf.scan
+    app.processEvents()                                         # the deferred startup refresh
+    assert s.res["scanned"].text() == "–" and "Nothing scanned" in s.res_note.text()
+    scan_all(wf)
+    assert "6 files" in s.res["scanned"].text()
+    assert "2 extra copies" in s.res["dupes"].text()
+    assert s.res["archived"].text() == "none"
+    assert "4 files" in s.res["eligible"].text() and "10.10 KB" in s.res["eligible"].text()
+    assert "1 × BD-25 (0% full)" in s.res["discs"].text() and "1 × DVD-5" in s.res["discs"].text()
+    assert {r[0] for r in s.type_model.rows} == {"Images", "Videos", "Documents"}
+    assert "files listed" in s.last.text() and "hashed" in s.last.text()       # last-scan line moved into Results
+
+    # staging the Videos set reserves it at once; marking it burned keeps it out
+    b = wf.burn
+    b.mask.setText("Videos")
+    b.out.setText(str(wf.out))
+    b.build()
+    assert "4 files" in s.res["eligible"].text()                                # planned only: nothing reserved yet
+    b.export(selected_only=False)
+    wait(b.exportingChanged, lambda on: on is False)
+    assert "1 file " in s.res["archived"].text() and "3 files" in s.res["eligible"].text()
+    wf.discs.refresh()
+    wf.discs.view.selectRow(0)
+    wf.discs.mark_burned()
+    assert "1 file " in s.res["archived"].text() and "3 files" in s.res["eligible"].text()
+    assert {r[0] for r in s.type_model.rows} == {"Images", "Documents"}
+
+    # disabling the sources empties the numbers (sources edit -> results refresh)
+    wf.sources.model.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+    wf.sources.model.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+    assert s.res["scanned"].text() == "–"

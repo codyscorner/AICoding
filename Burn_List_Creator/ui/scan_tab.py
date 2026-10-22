@@ -1,4 +1,5 @@
 """Scan tab: start/cancel a scan on a worker thread with live progress, MB/s and ETA."""
+import sqlite3
 import time
 
 from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSignal
@@ -6,9 +7,9 @@ from PyQt6.QtWidgets import (QComboBox, QDialog, QGridLayout, QGroupBox, QHBoxLa
                              QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
                              QWidget, QHeaderView)
 
-from core import db
+from core import db, planner
 from core.scanner import Scanner
-from .tables import MaskPicker
+from .tables import ListModel, MaskPicker, make_table
 from .theme import dot
 from .widgets import ElidedLabel, fmt_dur, human_bytes
 
@@ -119,10 +120,46 @@ class ScanTab(QWidget):
         hl.addLayout(wr)
         hl.addWidget(hash_hint)
 
+        # results: what a plan would burn right now (dedupe + skip files already on discs)
+        self.last = QLabel()                                   # last-scan line, moved here from the window bottom
+        self.last.setTextFormat(Qt.TextFormat.RichText)
+        self.last.setWordWrap(True)
+        self.res = {k: QLabel("–") for k in ("scanned", "dupes", "archived", "eligible", "discs")}
+        for k, v in self.res.items():
+            v.setObjectName("value")
+            v.setWordWrap(True)
+        self.res["eligible"].setStyleSheet("font-size: 12pt;")
+        rgrid = QGridLayout()
+        rgrid.setHorizontalSpacing(18)
+        rgrid.setVerticalSpacing(7)
+        for i, (key, name) in enumerate([("scanned", "Files scanned"), ("dupes", "Duplicate copies"),
+                                         ("archived", "Already on discs"), ("eligible", "Eligible to burn"),
+                                         ("discs", "Would fill about")]):
+            lab = QLabel(name)
+            lab.setObjectName("dim")
+            rgrid.addWidget(lab, i, 0, Qt.AlignmentFlag.AlignTop)
+            rgrid.addWidget(self.res[key], i, 1)
+        rgrid.setColumnStretch(1, 1)
+        self.type_model = ListModel(["File type", "Files", "Data"], {1: lambda v: f"{v:,}", 2: human_bytes}, right=(1, 2))
+        self.type_view, _ = make_table(self.type_model, stretch_col=0, widths={1: 90, 2: 110})
+        self.type_view.sortByColumn(2, Qt.SortOrder.DescendingOrder)
+        self.type_view.setMinimumHeight(150)
+        self.res_note = QLabel()
+        self.res_note.setObjectName("dim")
+        self.res_note.setWordWrap(True)
+        results = QGroupBox("Results — what would be burned")
+        rl = QVBoxLayout(results)
+        rl.addWidget(self.last)
+        rl.addSpacing(4)
+        rl.addLayout(rgrid)
+        rl.addSpacing(6)
+        rl.addWidget(self.type_view, 1)
+        rl.addWidget(self.res_note)
+
         left = QVBoxLayout()
         left.addWidget(types)
         left.addWidget(hashing)
-        left.addStretch(1)
+        left.addWidget(results, 1)
 
         # ── right column: progress
         self.status = QLabel()
@@ -163,20 +200,18 @@ class ScanTab(QWidget):
         cols.addLayout(left, 1)
         cols.addWidget(prog, 1)
 
-        self.last = QLabel()
-        self.last.setTextFormat(Qt.TextFormat.RichText)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(12)
         lay.addLayout(top)
         lay.addLayout(cols, 1)
-        lay.addWidget(self.last)
 
         self.tick = QTimer(self)
         self.tick.setInterval(500)
         self.tick.timeout.connect(self._tick)
         self.reload_roots()
         self._show_last_scan()
+        QTimer.singleShot(0, self.refresh_results)             # after the window is up: big libraries take a moment
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -187,6 +222,40 @@ class ScanTab(QWidget):
         """After the Settings dialog: new worker default and preset list."""
         self.workers.setValue(int(self.cfg.get("workers", 4)))
         self.mask.set_presets(self.cfg.get("presets"))
+        self.refresh_results()
+
+    def refresh_results(self) -> None:
+        """Fill the Results section: what a plan would burn right now. Called after a scan, when discs change
+        (staged/burned files drop out) and when sources are enabled/disabled."""
+        try:
+            e = planner.eligible_summary(self.conn, self.cfg.get("presets"), self.cfg.get("exclude_burned", True),
+                                         self.cfg.get("reserve_staged", True), float(self.cfg.get("margin_pct", 2.0)))
+            pending = sum(s[1] for s in db.root_stats(self.conn).values())
+        except sqlite3.ProgrammingError:          # window already closed its database (deferred call fired late)
+            return
+        self.type_model.set_rows(e.by_type)
+        if not e.scanned_files:
+            for v in self.res.values():
+                v.setText("–")
+            self.res_note.setText("Nothing scanned yet." if not pending else
+                                  f"{pending:,} file(s) are listed but not hashed yet — finish the scan to see results.")
+            return
+        def files(n):
+            return f"{n:,} file" + ("" if n == 1 else "s")
+
+        self.res["scanned"].setText(f"{files(e.scanned_files)}  ·  {human_bytes(e.scanned_bytes)}")
+        self.res["dupes"].setText(f"{e.duplicate_files:,} extra cop{'y' if e.duplicate_files == 1 else 'ies'}  ·  "
+                                  f"{human_bytes(e.duplicate_bytes)} left off the discs")
+        self.res["archived"].setText(f"{files(e.archived_files)}  ·  {human_bytes(e.archived_bytes)}" if e.archived_files
+                                     else "none")
+        self.res["eligible"].setText(f"{files(e.eligible_files)}  ·  {human_bytes(e.eligible_bytes)}")
+        self.res["discs"].setText("   ·   ".join(
+            f"{n:,} × {name}" + (f" ({pct:.0f}% full)" if n == 1 else "")
+            for name, (n, pct) in e.discs.items()) or "nothing left to burn")
+        self.res_note.setText(
+            "Eligible = unique files (one copy of each), minus anything already on a burned or staged disc. "
+            "Disc counts are size estimates; Build Plan on the Burn Set tab gives the exact split."
+            + (f"  {pending:,} file(s) still waiting to be hashed are not counted." if pending else ""))
 
     def set_locked(self, locked: bool) -> None:
         """Another job (an export) owns the files: don't let a scan start."""
@@ -306,6 +375,7 @@ class ScanTab(QWidget):
             self.status.setText(dot("ok", "Scan complete"))
         self._show_last_done(res)
         self._set_errors(res.errors)
+        self.refresh_results()
         self.worker = None
         self.scanFinished.emit()
 
