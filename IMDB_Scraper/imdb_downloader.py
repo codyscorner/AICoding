@@ -402,6 +402,16 @@ class DownloadWorker(QThread):
 
         self.finished.emit(total_downloaded, total_skipped, total_failed, last_out_dir)
 
+    def _wait_for_gallery(self, page, timeout_ms: int = 30000) -> None:
+        """IMDB's AWS WAF first answers with a self-solving challenge stub (HTTP
+        202) that reloads into the real page a few seconds later. A fixed short
+        wait reads the stub and finds 0 images, so wait for the gallery tiles."""
+        try:
+            page.wait_for_selector("[data-testid^='mosaic-img']", timeout=timeout_ms)
+        except Exception:
+            self.log.emit("Gallery did not appear - IMDB may be challenging this "
+                          "session; wait a while and retry.")
+
     def _scrape(self, imdb_id: str, id_type: str) -> tuple[str, list[dict]]:
         images: list[dict] = []
         title_name = imdb_id
@@ -423,13 +433,15 @@ class DownloadWorker(QThread):
             context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
+            # No page.route() request blocking here: IMDB's WAF now fails the
+            # gallery load (0 images) when request interception is active.
             page = context.new_page()
-            page.route("**/*.{woff,woff2,ttf,otf}", lambda r: r.abort())
 
             self.log.emit("Opening IMDB media gallery...")
             page.goto(f"https://www.imdb.com/{base}/{imdb_id}/mediaindex/",
                       wait_until="domcontentloaded")
             page.wait_for_timeout(random.randint(1600, 2800))
+            self._wait_for_gallery(page)
 
             # Title
             try:
@@ -479,6 +491,7 @@ class DownloadWorker(QThread):
                     f"https://www.imdb.com/{base}/{imdb_id}/mediaindex/?page={pg_num}",
                     wait_until="domcontentloaded"
                 )
+                self._wait_for_gallery(page)
                 entries = collect(page)
                 images.extend(entries)
                 self.log.emit(f"Page {pg_num}/{total_pages} — {len(entries)} images")
