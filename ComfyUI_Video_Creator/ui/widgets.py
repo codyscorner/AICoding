@@ -45,9 +45,39 @@ def sort_params(option: str):
     return (lambda p: p.name.lower()), False
 
 
+def search_terms(text: str) -> list[str]:
+    """'Living  808p' -> ['living', '808p']. Each word is matched on its own."""
+    return text.lower().split()
+
+
+def matches_search(terms: list[str], text: str) -> bool:
+    """True when EVERY term appears somewhere in ``text`` (any order, any case).
+    No terms = everything matches."""
+    low = text.lower()
+    return all(t in low for t in terms)
+
+
 # --------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------- #
+
+
+class SearchBox(QLineEdit):
+    """Filter box: clear (✕) button, and Esc empties it. Esc on an already
+    empty box is passed on, so it never swallows a key something else wants."""
+
+    def __init__(self, placeholder: str, parent=None):
+        super().__init__(parent)
+        self.setPlaceholderText(placeholder)
+        self.setClearButtonEnabled(True)
+        self.setToolTip("Every word you type must appear in the name, in any order "
+                        "(e.g. \"living 808\"). Not case-sensitive. Esc clears.")
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.text():
+            self.clear()
+            return
+        super().keyPressEvent(event)
 
 class ElidedLabel(QLabel):
     """Single-line label that elides its text to the available width and
@@ -325,10 +355,14 @@ class ImageLoaderThread(QThread):
             thumb_dir = None
 
         try:
+            # Skip EVERY thumbnails cache, not just the top-level one: a
+            # subfolder can have its own (the video loader / Chain Automator
+            # make one per folder), and its JPGs would show up as source images.
             images = sorted(
                 (p for p in self._folder.rglob("*")
                  if p.suffix.lower() in IMAGE_EXTS
-                 and (thumb_dir is None or thumb_dir not in p.parents)),
+                 and not any(part.lower() == "thumbnails"
+                             for part in p.relative_to(self._folder).parts[:-1])),
                 key=self._sort_key, reverse=self._reverse,
             )
         except OSError:
@@ -453,9 +487,15 @@ class MediaBrowser(QWidget):
 
     def __init__(self, kind: str, folder: str, sort_option: str, ffmpeg_getter, parent=None,
                  multi: bool = False, title: str | None = None, hint: str = "",
-                 show_delete: bool = True, processed_provider=None, recursive: bool = False):
+                 show_delete: bool = True, processed_provider=None, recursive: bool = False,
+                 search: bool = False):
         super().__init__(parent)
         self.kind = kind                      # "image" | "video"
+        # Name search (Image → Video tab; the Library has its own row). Not
+        # saved anywhere — a filter left on from last time would look like
+        # missing images.
+        self._terms: list[str] = []
+        self._search: SearchBox | None = None
         # Videos only (images always include subfolders): also list the videos
         # in every subfolder, which is where per-workflow output ends up.
         self._recursive = recursive
@@ -526,7 +566,20 @@ class MediaBrowser(QWidget):
         self._show_all.toggled.connect(lambda _on: self._apply_processed_filter())
         row2.addSpacing(8)
         row2.addWidget(self._show_all)
-        row2.addStretch()
+        if search:
+            row2.addSpacing(8)
+            self._search = SearchBox(f"Search {noun.lower()} names…  (Ctrl+F)")
+            # Short pause after the last key so a fast typist doesn't re-filter
+            # thousands of tiles on every letter.
+            self._search_timer = QTimer(self)
+            self._search_timer.setSingleShot(True)
+            self._search_timer.setInterval(150)
+            self._search_timer.timeout.connect(self._on_search)
+            self._search.textChanged.connect(lambda _t: self._search_timer.start())
+            row2.addWidget(self._search, stretch=1)
+            row2.addSpacing(8)
+        else:
+            row2.addStretch()
         self._status = QLabel("")
         self._status.setObjectName("status_dim")
         row2.addWidget(self._status)
@@ -707,10 +760,22 @@ class MediaBrowser(QWidget):
         self._loader.finished_loading.connect(lambda n: self._on_loaded(n, previous))
         self._loader.start()
 
+    def _previous_matches(self, key: str) -> bool:
+        """select_key() un-hides a finished tile on purpose (it was asked for by
+        name), but it must not punch a hole in the name search: a tile that
+        doesn't match stays hidden and unselected."""
+        if not self._terms:
+            return True
+        for i in range(self.grid.count()):
+            item = self.grid.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == key:
+                return matches_search(self._terms, item.text())
+        return False
+
     def _on_loaded(self, n: int, previous: str | None):
         self._loading = False
         self._update_status()
-        if previous:
+        if previous and self._previous_matches(previous):
             self.grid.select_key(previous)
         self.loaded.emit(n)
 
@@ -741,17 +806,35 @@ class MediaBrowser(QWidget):
         self.grid.set_badge(item, text, running)
 
     def _mark_processed(self, item):
-        """Hide a tile that already has a finished video, unless Show all is on."""
+        """Decide whether a tile is shown. The ONE place visibility is set, so
+        the two filters can't undo each other: a tile is hidden when it already
+        has a finished video (unless Show all is on) OR it doesn't match the
+        name search. The search runs on the tile's label, i.e. the path under
+        the image folder (``Living Room\\Kissing_73025_808p.png``)."""
         key = item.data(Qt.ItemDataRole.UserRole)
         name = Path(key).name.lower()
         done = name in self._processed
         if not done and Path(key).suffix.lower() in IMAGE_EXTS:
             done = stem_token(name) in self._processed     # a video named after it is in the folder
         item.setData(PROCESSED_ROLE, done)
-        hide = done and not self._show_all.isChecked()
+        hide = (done and not self._show_all.isChecked()) or not matches_search(self._terms, item.text())
         if hide and item.isSelected():
-            item.setSelected(False)
-        item.setHidden(hide)
+            item.setSelected(False)       # never queue a picture you can't see
+        if item.isHidden() != hide:
+            item.setHidden(hide)
+
+    def _on_search(self):
+        terms = search_terms(self._search.text()) if self._search else []
+        if terms == self._terms:
+            return
+        self._terms = terms
+        self._apply_processed_filter()
+
+    def focus_search(self):
+        """Ctrl+F: jump to the search box with its text selected."""
+        if self._search is not None:
+            self._search.setFocus()
+            self._search.selectAll()
 
     def _apply_processed_filter(self):
         for i in range(self.grid.count()):
@@ -767,16 +850,23 @@ class MediaBrowser(QWidget):
         self._apply_processed_filter()
 
     def _update_status(self):
-        """'181 images · 57 done hidden · 3 selected'."""
+        """'181 images · 57 done hidden · 12 match "living 808" · 3 selected'."""
         if self._loading:
             return
         noun = "image" if self.kind == "image" else "video"
         items = [self.grid.item(i) for i in range(self.grid.count())]
-        hidden = sum(1 for it in items if it.data(PROCESSED_ROLE) and it.isHidden())
+        show_all = self._show_all.isChecked()
+        hidden = sum(1 for it in items if it.data(PROCESSED_ROLE) and not show_all)
         shown = len(items) - hidden
         text = f"{shown} {noun}{'s' if shown != 1 else ''}"
         if hidden:
             text += f" · {hidden} done hidden"
+        if self._terms:
+            matched = sum(1 for it in items if not it.isHidden())
+            query = " ".join(self._terms)
+            if len(query) > 30:
+                query = query[:29] + "…"
+            text += f" · {matched} match “{query}”"
         selected = len(self.selected_paths())
         if selected:
             text += f" · {selected} selected"

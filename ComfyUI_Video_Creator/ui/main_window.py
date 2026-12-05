@@ -107,6 +107,9 @@ class MainWindow(QMainWindow):
         refresh_btn.clicked.connect(self.refresh_lists)
         header.addWidget(refresh_btn)
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_lists)
+        # One window-wide Ctrl+F that goes to the search box of the tab on
+        # screen (two same-key shortcuts in one window would cancel each other).
+        QShortcut(QKeySequence.StandardKey.Find, self, activated=self._focus_search)
         settings_btn = QPushButton("⚙ Settings")
         settings_btn.setObjectName("secondary_btn")
         settings_btn.clicked.connect(self._open_settings)
@@ -117,7 +120,8 @@ class MainWindow(QMainWindow):
         # Multi-select: every selected image becomes its own queued run.
         self._image_browser = MediaBrowser("image", self.config.get("image_dir", ""),
                                            self.config.get("image_sort", "Name A→Z"), self._ffmpeg,
-                                           multi=True, processed_provider=self._processed_sources)
+                                           multi=True, processed_provider=self._processed_sources,
+                                           search=True)
         self._image_panel = RunPanel("image", self.config)
         self._tabs.addTab(self._make_tab(self._image_browser, self._image_panel), "🖼  Image → Video")
 
@@ -246,6 +250,15 @@ class MainWindow(QMainWindow):
         panel.show_queue_requested.connect(self._show_queue)
         panel.set_queue_probe(self._queued_duplicate)
         panel.play_requested.connect(self._play)
+
+    def _focus_search(self):
+        """Ctrl+F: the Image tab's name search or the Library's filename filter.
+        The Text → Video tab has no list, so it does nothing there."""
+        index = self._tabs.currentIndex()
+        if index == TAB_INDEX["image"]:
+            self._image_browser.focus_search()
+        elif index == TAB_INDEX["library"]:
+            self._library.focus_search()
 
     def refresh_lists(self):
         """F5 / ↻ Lists: everything that lists a folder or the server is

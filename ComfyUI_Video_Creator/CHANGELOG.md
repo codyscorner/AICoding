@@ -1,5 +1,14 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.23.0
+- **Search box on the Image → Video grid.** It sits on the Sort / Show all row and filters the thumbnails by the name shown under them, which includes the subfolder (`Living Room\Kissing_73025_808p.png`). Every word you type must appear somewhere in the name, in any order and any case: `living 808` or `christmas 440`. Filtering waits 150 ms after the last key so thousands of tiles don't re-filter on every letter
+- Works with **Show all** / the finished-source hiding instead of fighting it: one visibility check (`MediaBrowser._mark_processed`) decides each tile, shown only if it matches the search *and* isn't hidden as done. The search keeps applying through Refresh / F5, sort changes and new results; the reselect-after-refresh no longer brings back a tile the search hides
+- A selected tile that the search hides is deselected, so Create / Space can't queue a picture that's off screen
+- Status line adds the match count: `2453 images · 168 done hidden · 42 match "living" · 1 selected`
+- **Ctrl+F** jumps to the search box on the tab you're on (Image grid search, or the Library's filename filter); **Esc** in either box clears it. The search is not saved, so the grid always opens unfiltered
+- **Library filename filter** now uses the same rule: every word must appear, any order (it used to need the exact phrase)
+- **Fix: thumbnail caches in subfolders showed up as images.** The image scan skipped only the top-level `thumbnails` folder, so a subfolder's own cache (e.g. `Beach House\thumbnails\…`, made by the Chain Automator or the video loader) was listed as source pictures. Any folder named `thumbnails` is now skipped, the same as the video scan
+
 ### v2.22.1
 - **Model sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before it answers, and its proxy gives up after ~100 s (HTTP 524), throwing the half-joined file away. For a big file (measured: 21 GB, in 8 MB or 90 MB parts) that happens every time, so the old 6 retries re-sent the whole file for nothing. Now a 524/504 on the final step gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (download it on the pod). Other upload errors keep the normal retries. Ported from AI Image Studio v3.3.4
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: ↻ Refresh, 🎲 Random, Browse, 📂 Open, 🗑 Delete, and the video player's ⏸ Pause / ▶ Play, ■ Stop, ⛶ Full screen, ⏮ Prev, ⏭ Next.

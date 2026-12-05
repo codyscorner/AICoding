@@ -20,7 +20,7 @@ from file_ops import archive_paths, delete_paths, thumbnail_caches
 from media_tools import extract_embedded_prompt, probe
 from ui.prompt_history import describe_timing, find_entry_for_result, format_entry
 from ui.styles import COLORS
-from ui.widgets import MediaBrowser, NoScrollComboBox
+from ui.widgets import MediaBrowser, NoScrollComboBox, SearchBox, matches_search, search_terms
 from workflow_folders import apply_sort, folder_rel, library_workflow_folders, plan_sort
 
 SCOPE_ALL = "*all"        # every video under the Library folder, workflow folders included
@@ -143,9 +143,7 @@ class LibraryTab(QWidget):
         filt_row = QHBoxLayout()
         filt_row.setSpacing(6)
         filt_row.addWidget(QLabel("Search:"))
-        self._search = QLineEdit()
-        self._search.setPlaceholderText("Filter by filename…")
-        self._search.setClearButtonEnabled(True)
+        self._search = SearchBox("Filter by filename…  (Ctrl+F)")
         self._search.textChanged.connect(self._apply_filter)
         filt_row.addWidget(self._search, stretch=1)
         filt_row.addWidget(QLabel("Date:"))
@@ -520,15 +518,20 @@ class LibraryTab(QWidget):
         self._rebuild_date_values()
         self._apply_filter()
 
+    def focus_search(self):
+        """Ctrl+F: jump to the filename filter with its text selected."""
+        self._search.setFocus()
+        self._search.selectAll()
+
     def _apply_filter(self, *_):
-        query = self._search.text().strip().lower()
+        terms = search_terms(self._search.text())      # every word must appear, any order
         mode = self._date_mode.currentData()
         dval = self._date_value.currentData() if mode and mode != "all" else ""
         grid = self.browser.grid
         shown = 0
         for i in range(grid.count()):
             item = grid.item(i)
-            ok = (not query or query in item.text().lower())
+            ok = matches_search(terms, item.text())
             if ok and dval:
                 ok = self._date_key(self._item_ctime(item), mode) == dval
             item.setHidden(not ok)
