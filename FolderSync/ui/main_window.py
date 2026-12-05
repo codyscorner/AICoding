@@ -1,4 +1,5 @@
 import csv
+import os
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QFileSystemWatcher
@@ -34,6 +35,11 @@ def _fmt_size(size: int) -> str:
             return f"{val:.1f} {unit}"
         val /= 1024.0
     return f"{val:.1f} TB"
+
+
+def _win_path(p: str) -> str:
+    """Return a Windows-style path with backslashes ("" stays ""). Qt dialogs return "/"."""
+    return os.path.normpath(p) if p else ""
 
 
 class MainWindow(QMainWindow):
@@ -265,7 +271,7 @@ class MainWindow(QMainWindow):
         start = edit.text() or str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "Select Folder", start)
         if folder:
-            edit.setText(folder)
+            edit.setText(_win_path(folder))
 
     def _on_preset_selected(self, text: str) -> None:
         value = self._PRESETS.get(text, "")
@@ -281,16 +287,18 @@ class MainWindow(QMainWindow):
         self._on_clear()
 
     def _load_saved_paths(self) -> None:
-        self._src_edit.setText(self._config.get("source_path", ""))
-        self._dst_edit.setText(self._config.get("dest_path", ""))
+        self._src_edit.setText(_win_path(self._config.get("source_path", "")))
+        self._dst_edit.setText(_win_path(self._config.get("dest_path", "")))
         self._mask_edit.setText(self._config.get("file_mask", ""))
         self._subfolder_check.setChecked(self._config.get("include_subfolders", False))
         self._hash_check.setChecked(self._config.get("hash_verify", False))
 
     # ------------------------------------------------------------------
     def _on_compare(self) -> None:
-        src = self._src_edit.text().strip()
-        dst = self._dst_edit.text().strip()
+        src = _win_path(self._src_edit.text().strip())
+        dst = _win_path(self._dst_edit.text().strip())
+        self._src_edit.setText(src)
+        self._dst_edit.setText(dst)
         if not src or not dst:
             self._status_label.setText("Set both Source and Destination folders first.")
             return
@@ -363,8 +371,8 @@ class MainWindow(QMainWindow):
 
         self._worker = SyncWorker(
             mode="delete" if reverse else "copy",
-            source=self._src_edit.text().strip(),
-            dest=self._dst_edit.text().strip(),
+            source=_win_path(self._src_edit.text().strip()),
+            dest=_win_path(self._dst_edit.text().strip()),
             recursive=self._subfolder_check.isChecked(),
             missing_files=self._diff_files,
         )
@@ -402,6 +410,7 @@ class MainWindow(QMainWindow):
             return
         default_name = f"foldersync_report_{self._last_action.lower()}.csv"
         path, _ = QFileDialog.getSaveFileName(self, "Export Report", default_name, "CSV Files (*.csv)")
+        path = _win_path(path)
         if not path:
             return
         try:
@@ -462,8 +471,8 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setVisible(busy)
 
     def _save_config(self) -> None:
-        self._config.set("source_path", self._src_edit.text().strip())
-        self._config.set("dest_path", self._dst_edit.text().strip())
+        self._config.set("source_path", _win_path(self._src_edit.text().strip()))
+        self._config.set("dest_path", _win_path(self._dst_edit.text().strip()))
         self._config.set("include_subfolders", self._subfolder_check.isChecked())
         self._config.set("file_mask", self._mask_edit.text().strip())
         self._config.set("hash_verify", self._hash_check.isChecked())
@@ -484,8 +493,8 @@ class MainWindow(QMainWindow):
         values = self._profiles.get(name)
         if not values:
             return
-        self._src_edit.setText(values.get("source", ""))
-        self._dst_edit.setText(values.get("dest", ""))
+        self._src_edit.setText(_win_path(values.get("source", "")))
+        self._dst_edit.setText(_win_path(values.get("dest", "")))
         self._subfolder_check.setChecked(values.get("recursive", False))
         self._mask_edit.setText(values.get("file_mask", ""))
         self._hash_check.setChecked(values.get("hash_verify", False))
@@ -497,8 +506,8 @@ class MainWindow(QMainWindow):
         if not ok or not name:
             return
         values = {
-            "source": self._src_edit.text().strip(),
-            "dest": self._dst_edit.text().strip(),
+            "source": _win_path(self._src_edit.text().strip()),
+            "dest": _win_path(self._dst_edit.text().strip()),
             "recursive": self._subfolder_check.isChecked(),
             "file_mask": self._mask_edit.text().strip(),
             "hash_verify": self._hash_check.isChecked(),
@@ -527,7 +536,7 @@ class MainWindow(QMainWindow):
     # Watch mode
     def _on_watch_toggled(self, enabled: bool) -> None:
         if enabled:
-            src = self._src_edit.text().strip()
+            src = _win_path(self._src_edit.text().strip())
             if not src or not Path(src).is_dir():
                 self._status_label.setText("Set a valid Source folder before enabling Watch mode.")
                 self._watch_check.setChecked(False)

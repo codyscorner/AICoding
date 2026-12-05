@@ -5,6 +5,8 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from hash_cache import HashCache
+
 
 def _hash_file(path: Path) -> str:
     h = hashlib.blake2b(digest_size=16)
@@ -12,6 +14,18 @@ def _hash_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _cached_hash(cache, path: Path) -> str:
+    """Hash a file, reusing the SQLite cache when size + mtime are unchanged."""
+    if cache is None:
+        return _hash_file(path)
+    st = path.stat()
+    digest = cache.get(str(path), st.st_size, st.st_mtime_ns)
+    if digest is None:
+        digest = _hash_file(path)
+        cache.put(str(path), st.st_size, st.st_mtime_ns, digest)
+    return digest
 
 
 class SyncWorker(QThread):
@@ -133,10 +147,41 @@ class SyncWorker(QThread):
             self.log.emit(f"WARNING: Could not scan source — {exc}")
             entries = []
 
+        cache = None
+        if self._hash_verify:
+            try:
+                cache = HashCache()
+            except Exception as exc:  # cache is optional; never block a compare
+                self.log.emit(f"WARNING: Hash cache unavailable — {exc}")
+        try:
+            self._compare_loop(entries, dest_index, cache, missing)
+        finally:
+            if cache:
+                self.log.emit(f"Hash cache: {cache.hits} reused, {cache.misses} computed "
+                              f"({cache.db_path})")
+                cache.close()
+        if self._cancelled:
+            self.log.emit("Cancelled.")
+            return
+        scanned = self._scanned
+        differs = self._differs
+
+        self.log.emit(f"Source has {scanned} file(s).")
+        if self._hash_verify:
+            self.log.emit(f"Content mismatches found: {differs}")
+        self.log.emit("─" * 48)
+        if missing:
+            self.log.emit(f"Files to sync: {len(missing)}. Ready to sync.")
+        else:
+            self.log.emit("Destination is up to date — nothing to copy.")
+        self.compare_done.emit(missing)
+
+    def _compare_loop(self, entries, dest_index, cache, missing) -> None:
+        scanned = 0
+        differs = 0
         for src_file in entries:
             if self._cancelled:
-                self.log.emit("Cancelled.")
-                return
+                break
             try:
                 if not src_file.is_file():
                     continue
@@ -162,7 +207,7 @@ class SyncWorker(QThread):
             elif self._hash_verify:
                 dst_file = dest_index[key]
                 try:
-                    if _hash_file(src_file) != _hash_file(dst_file):
+                    if _cached_hash(cache, src_file) != _cached_hash(cache, dst_file):
                         differs += 1
                         missing.append({
                             "name":     src_file.name,
@@ -174,15 +219,8 @@ class SyncWorker(QThread):
                 except OSError as exc:
                     self.log.emit(f"WARNING: Could not hash {src_file.name} — {exc}")
 
-        self.log.emit(f"Source has {scanned} file(s).")
-        if self._hash_verify:
-            self.log.emit(f"Content mismatches found: {differs}")
-        self.log.emit("─" * 48)
-        if missing:
-            self.log.emit(f"Files to sync: {len(missing)}. Ready to sync.")
-        else:
-            self.log.emit("Destination is up to date — nothing to copy.")
-        self.compare_done.emit(missing)
+        self._scanned = scanned
+        self._differs = differs
 
     # ------------------------------------------------------------------
     def _run_reverse(self) -> None:
@@ -257,7 +295,7 @@ class SyncWorker(QThread):
             shutil.copy2(info["src_path"], dst)
             copied.append(info)
 
-            self.log.emit(f"Copied: {info['rel_path']}")
+            self.log.emit(f"Copied: {info['src_path']}  →  {dst}")
             self.progress.emit(i + 1, total)
 
         self.copy_done.emit(copied)
