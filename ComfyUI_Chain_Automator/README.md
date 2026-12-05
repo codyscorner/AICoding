@@ -1,6 +1,6 @@
 # ComfyUI Workflow Chain Automator
 
-Version: 3.12.2
+Version: 3.12.3
 
 Automates a chain of ComfyUI segments (up to 10), stitching the outputs into a single final video. Supports both local ComfyUI and RunPod deployments.
 
@@ -9,7 +9,7 @@ Automates a chain of ComfyUI segments (up to 10), stitching the outputs into a s
 - Chains multiple ComfyUI workflow segments automatically
 - Segment count driven by your workflow config — no hardcoded limits (max 10)
 - **Batch mode**: run N images simultaneously — one model load per segment, N outputs (uses `LoadImageListFromDir //Inspire`); every segment's batch workflow is validated when the chain is selected (and at startup) — a missing or unwired list loader disables Start Batch / Auto Run and shows exactly which file/node to fix, instead of a late "expected N videos, got 1"
-- **LoRA check & sync**: every LoRA a chain names is verified in the local LoRA folder (Settings > Folders) and, in RunPod mode, on the pod's volume via RunPod's S3 API (Settings > RunPod Volume). Missing-locally blocks Start with the file/segment named; missing-on-pod is uploaded from the local folder on Start (or via the ⇅ LoRAs button) before the batch runs. Module: `lora_sync.py`
+- **LoRA check & sync**: every LoRA a chain names is verified in the local LoRA folder (Settings > Folders) and, in RunPod mode, on the pod's volume via RunPod's S3 API (Settings > RunPod Volume). Missing-locally blocks Start with the file/segment named; missing-on-pod is uploaded from the local folder on Start (or via the ⇅ LoRAs button) before the batch runs. A file too big for RunPod's S3 upload (roughly 6-7 GB and up: HTTP 524 while the pod joins the parts) is tried once and then reported with how to put it on the pod directly. Module: `lora_sync.py`
 - Dual workflow sets: `workflow_segment_XX_batch.json` in chain subfolder
 - Split-pane UI: image browser (with sort) on the left, controls on the right
 - Background image loading — UI appears instantly, thumbnails load progressively
@@ -25,7 +25,7 @@ Automates a chain of ComfyUI segments (up to 10), stitching the outputs into a s
 - FFmpeg local last-frame extraction (`-sseof -0.1`) for smooth segment transitions
 - Final video stitched with FFmpeg and archived as a zip
 - Built-in video player with playlist — plays all batch results back-to-back after completion
-- Alert sound (optional, Settings > Prompts & Sound) — plays when a batch or Auto Run finishes and for RunPod pod events
+- Alert sound (optional, Settings > Prompts & Sound) — plays inside the app when a batch or Auto Run finishes and for RunPod pod events; any key press or click in the app stops it
 - Library tab with video browser, sort options, multi-select, **Play Selected** playlist, and delete
 - **Settings button in Library**: re-embeds each segment's ComfyUI prompt graph into the final stitched video (ffmpeg concat normally strips it) and shows prompts/sampler/model settings per segment for a single selected video
 - Every batch zip includes a `prompts.txt` — plain-text summary of every segment's prompts/sampler/video settings, readable in Notepad without opening any file individually

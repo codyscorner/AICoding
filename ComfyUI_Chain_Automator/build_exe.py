@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT   = Path(__file__).parent
 DIST   = ROOT / "dist"
-OUTPUT = Path(r"P:\Apps\VibeCoded\ComfyUI Chain Automator")
+OUTPUT = Path(r"P:\Apps\AICoded\ComfyUI Chain Automator")
 
 # The app needs boto3 (LoRA pod check via RunPod's S3 API); the system
 # Python does not have it, the repo .venv does. If we were started with a
