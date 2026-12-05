@@ -107,7 +107,7 @@ Wakes one of your **existing** RunPod pods from inside the app (it never creates
 - **On launch** the app shows any pod that is already running (use it / start another / stop it) or offers to start one. Turn this off with *Settings > RunPod > Ask on launch*.
 - **Start Pod** walks your priority-ordered pod list (GPU model first, then pod order) and uses the first healthy pod; zero-GPU resumes are detected and skipped. The RunPod URL and mode are written for you.
 - **Header readout** shows what the pod has cost this session; an optional **spend limit** stops the pod once the current run finishes, and **idle stop** stops it N minutes after the last run.
-- **Keep trying** re-sweeps the list every N minutes when every pod is busy; the **alert sound** plays when a pod is found, when it gives up, and when a run finishes.
+- **Keep trying** re-sweeps the list every N minutes when every pod is busy; the **alert sound** plays when a pod is found, when it gives up, and when a run finishes. It plays inside the app; any key press or click in the app stops it.
 - **On quit** you are asked whether to stop the connected pod.
 - The API key is read from `RUNPOD_API_KEY` or `api_keys.json` (`{"runpod_api_key": "..."}`) next to the EXE — never from the config file. `api_keys.json` is gitignored.
 
@@ -140,6 +140,10 @@ Double-click any thumbnail in the Randomizer grid to pin a specific style to tha
 Every successful generation appends a row to `prompt_log.csv` in the output folder: timestamp, output filename, prompt index, weight, note (e.g. `pinned`), and a preview of the prompt text used. Useful for auditing which prompt produced which output.
 
 ## Changelog
+
+### v1.9.9
+- **The alert sound plays inside the app and any key stops it.** `alerts.py` is now the Video Creator's Qt Multimedia player: .mp3/.wav/.ogg/.flac/.m4a play in-process instead of via winsound (which could not be stopped) or the default media player (an .mp3 opened an outside player the app could never reach). While it plays, any key press or mouse click in the app silences it; the key or click still does its normal job
+- **Model sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before it answers, and its proxy gives up after ~100 s (HTTP 524), throwing the half-joined file away. For a big file (measured: 21 GB, in 8 MB or 90 MB parts) that happens every time, so the old 6 retries re-sent the whole file for nothing. Now a 524/504 on the final step gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (download it on the pod). Other upload errors keep the normal retries. Ported from AI Image Studio v3.3.4
 
 ### v1.9.8
 - **Fix: Pin Style showed only the first 90 characters of each prompt**, so prompts that start with the same sentence were indistinguishable. Each row now shows the full prompt, wrapped to the list width, and the dialog opens larger (900x720)
