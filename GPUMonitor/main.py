@@ -2,7 +2,7 @@
 
 import sys
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 APP_ID = "CodyLab.GPUMonitor"
 
 

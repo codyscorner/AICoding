@@ -1,7 +1,7 @@
 # GPU Monitor
 
 Live monitoring and tuning for an NVIDIA RTX 3090 (any single NVIDIA GPU) while doing AI work.
-PyQt6 + pyqtgraph + NVML (`nvidia-ml-py`), navy theme, portable single-file EXE.
+PyQt6 + pyqtgraph + NVML (`nvidia-ml-py`), navy theme, portable one-folder build (`GPU_Monitor.exe` + `_internal`).
 
 ## What it shows
 - **Power** draw against the current limit (graph has a dashed limit line)
