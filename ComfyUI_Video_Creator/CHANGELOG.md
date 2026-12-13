@@ -1,5 +1,10 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.24.0
+- **Scenes loop and a multi-select walks the scene list.** With **Next scene after each video** (was *Next scene after Create*) on, every queued video takes the scene that is current at that moment and the strip steps on before the next one, so selecting 20 images with 5 scenes for `{{fighting}}` queues them as scenes 1-5, 1-5, 1-5, 1-5 (one select, one Create). A batch used to send the same scene to every selected image and step once afterwards
+- **Never stops at the end.** Once every scene has been used the ✓ marks clear and a new pass starts: *In order* goes from the last scene back to the first; *Shuffle (no repeats)* picks any scene but the one just used and again avoids repeats within the new pass. The *All scenes used* pop-up and the **↺ Reset used** button on the strip are gone (the 🎬 Scenes… dialog keeps **↺ Clear ✓ used marks** for starting a pass over by hand)
+- The log now lists which scene each queued video got, e.g. `Scenes: {{fighting}} used scenes 4, 5, 1, 2 of 5 (looped back to the start); next is 3`
+
 ### v2.23.0
 - **Search box on the Image → Video grid.** It sits on the Sort / Show all row and filters the thumbnails by the name shown under them, which includes the subfolder (`Living Room\Kissing_73025_808p.png`). Every word you type must appear somewhere in the name, in any order and any case: `living 808` or `christmas 440`. Filtering waits 150 ms after the last key so thousands of tiles don't re-filter on every letter
 - Works with **Show all** / the finished-source hiding instead of fighting it: one visibility check (`MediaBrowser._mark_processed`) decides each tile, shown only if it matches the search *and* isn't hidden as done. The search keeps applying through Refresh / F5, sort changes and new results; the reselect-after-refresh no longer brings back a tile the search hides

@@ -4,7 +4,9 @@ A prompt keeps ``{{tag}}`` markers (e.g. ``{{bedroom}}``). Each tag owns a list
 of snippets (scene descriptions). Whichever snippet is *current* for a tag is
 what the marker turns into when the prompt is sent, so only that one section of
 the prompt changes between runs. After a run is queued the library can step to
-the next snippet by itself, remembering which ones were already used.
+the next snippet by itself, remembering which ones were already used; once
+every snippet has been used the marks clear and a new pass starts, so the
+list loops forever and never needs a reset.
 
 Stored in ``scenes.json`` next to the config (portable, never %APPDATA%). One
 instance per file is shared by all three tabs (:func:`get_library`) so a change
@@ -176,9 +178,11 @@ class SceneLibrary:
 
     def advance(self, tags) -> list[str]:
         """Mark each tag's current snippet used, then move it to the next unused
-        one (next in list, or a random unused one when shuffling). Returns the
-        tags that had no unused snippet left — those stay where they are."""
-        exhausted = []
+        one (next in list, or a random unused one when shuffling). When every
+        snippet has been used the ✓ marks are cleared and a new pass starts:
+        in order that is the one after the current (so 5 → 1), shuffled it is
+        any snippet but the one just used. Returns the tags that looped like that."""
+        wrapped = []
         for tag in tags:
             t = self._tags.get(tag)
             if not t or not t["snippets"]:
@@ -188,15 +192,17 @@ class SceneLibrary:
             n = len(t["snippets"])
             start = max(self.current_index(tag), 0)
             unused = [i for i in range(n) if t["snippets"][i]["id"] not in t["used"]]
-            if not unused:
-                exhausted.append(tag)
-            elif self.order == ORDER_SHUFFLE:
+            if not unused:                      # pass complete: loop back around
+                wrapped.append(tag)
+                t["used"] = []
+                unused = [i for i in range(n) if i != start] or [start]
+            if self.order == ORDER_SHUFFLE:
                 t["current"] = t["snippets"][random.choice(unused)]["id"]
             else:
                 nxt = next((i for i in range(start + 1, start + n + 1) if (i % n) in unused), unused[0])
                 t["current"] = t["snippets"][nxt % n]["id"]
         self._changed()
-        return exhausted
+        return wrapped
 
     # -------------------------------------------------------------- render
     def values(self) -> dict[str, str]:

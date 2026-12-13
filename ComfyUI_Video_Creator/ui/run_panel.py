@@ -258,24 +258,23 @@ class RunPanel(QWidget):
         sw.addLayout(self._scene_rows_box)
         opts = QHBoxLayout()
         opts.setSpacing(6)
-        self._scene_advance = QCheckBox("Next scene after Create")
+        self._scene_advance = QCheckBox("Next scene after each video")
         self._scene_advance.setToolTip(
-            "After a run is queued, mark the scene used and move every tag to its next unused scene")
+            "After each video is queued, mark its scene used and move every tag to the next unused scene.\n"
+            "With several images selected, each one gets the next scene in turn; after the last scene\n"
+            "the list starts over from the beginning, so 20 images on 5 scenes get 1-5, 1-5, 1-5, 1-5.")
         self._scene_advance.setChecked(self._scenes.auto_advance)
         self._scene_advance.toggled.connect(lambda on: self._scenes.set_options(auto_advance=on))
         opts.addWidget(self._scene_advance)
         self._scene_order = NoScrollComboBox()
         self._scene_order.addItems(["In order", "Shuffle (no repeats)"])
-        self._scene_order.setToolTip("How the next scene is chosen: the next one in the list, or a random unused one")
+        self._scene_order.setToolTip(
+            "How the next scene is chosen: the next one in the list, or a random one not yet used in this pass.\n"
+            "Either way the list loops: once every scene has been used, a new pass starts.")
         self._scene_order.setCurrentIndex(1 if self._scenes.order == ORDER_SHUFFLE else 0)
         self._scene_order.currentIndexChanged.connect(
             lambda i: self._scenes.set_options(order=ORDER_SHUFFLE if i == 1 else ORDER_SEQUENTIAL))
         opts.addWidget(self._scene_order)
-        self._scene_reset = QPushButton("↺ Reset used")
-        self._scene_reset.setObjectName("small_btn")
-        self._scene_reset.setToolTip("Clear the ✓ marks so every scene counts as unused again")
-        self._scene_reset.clicked.connect(lambda: self._scenes.reset_used())
-        opts.addWidget(self._scene_reset)
         opts.addStretch()
         sw.addLayout(opts)
         self._scene_preview = ElidedLabel("")
@@ -1004,7 +1003,6 @@ class RunPanel(QWidget):
             w.blockSignals(False)
         self._scene_advance.setVisible(bool(tags))
         self._scene_order.setVisible(bool(tags))
-        self._scene_reset.setVisible(bool(tags))
 
         if list(self._scene_rows) != tags:
             self._clear_layout(self._scene_rows_box)
@@ -1575,24 +1573,35 @@ class RunPanel(QWidget):
                 + "\n\nAdd scenes with 🎬 Scenes…, or take the marker out of the prompt.")
             return
         sources = self._sources if len(self._sources) > 1 else [self._source]
+        # With "Next scene after each video" on, every queued video takes the
+        # scene that is current *at that moment* and the library then steps on,
+        # so a multi-select walks the scene list (and loops back to the start
+        # when it runs past the end). _queue_one renders the prompt as it goes,
+        # which is why the advance happens inside the loop, per video.
+        tags = [t for t in self._template_tags() if self._scenes.has(t)]
+        stepping = bool(tags) and self._scenes.auto_advance
+        trail: dict[str, list[str]] = {t: [] for t in tags}      # scene numbers used, per tag, in order
+        looped: set[str] = set()
         queued = 0
         for source in sources:
-            if self._queue_one(source):
-                queued += 1
+            if not self._queue_one(source):
+                continue
+            queued += 1
+            if stepping:
+                for t in tags:
+                    trail[t].append(str(self._scenes.current_index(t) + 1))
+                looped.update(self._scenes.advance(tags))
         if len(sources) > 1:
             self.append_log(f"Queued {queued} of {len(sources)} selected images as separate runs")
-        tags = [t for t in self._template_tags() if self._scenes.has(t)]
-        if queued and tags and self._scenes.auto_advance:
-            exhausted = self._scenes.advance(tags)
-            if exhausted:
-                self.append_log("Scenes: every scene for " + ", ".join(f"{{{{{t}}}}}" for t in exhausted)
-                                + " has now been used (staying on the last one — ↺ Reset used to start over)")
-                QMessageBox.information(
-                    self, "All scenes used",
-                    "Every scene for " + ", ".join(f"{{{{{t}}}}}" for t in exhausted)
-                    + " has now been used.\n\nIt stays on the last scene. Press ↺ Reset used to start over.")
-            else:
-                self.append_log("Scenes: moved to the next scene for " + ", ".join(f"{{{{{t}}}}}" for t in tags))
+        if queued and stepping:
+            for t in tags:
+                n = len(self._scenes.snippets(t))
+                used = trail[t]
+                line = (f"Scenes: {{{{{t}}}}} used scene{'s' if len(used) != 1 else ''} "
+                        f"{', '.join(used)} of {n}")
+                if t in looped:
+                    line += " (looped back to the start)"
+                self.append_log(f"{line}; next is {self._scenes.current_index(t) + 1}")
 
     def _queue_one(self, source: Path | None) -> bool:
         """Build, guard, record and emit one run for one source. Returns

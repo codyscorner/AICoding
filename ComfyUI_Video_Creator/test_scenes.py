@@ -41,15 +41,39 @@ class SceneTests(unittest.TestCase):
         lib.step("bedroom", 1)
         self.assertEqual(lib.current_index("bedroom"), 0)
 
-    def test_advance_sequential_marks_used_and_exhausts(self):
+    def test_advance_sequential_marks_used_and_loops(self):
         lib = make(self.tmp)
         self.assertEqual(lib.advance(["bedroom"]), [])
         self.assertEqual(lib.current_index("bedroom"), 1)
         self.assertEqual(lib.advance(["bedroom"]), [])
         self.assertEqual(lib.current_index("bedroom"), 2)
-        self.assertEqual(lib.advance(["bedroom"]), ["bedroom"])      # all three used
-        self.assertEqual(lib.current_index("bedroom"), 2)            # stays put
-        self.assertEqual(lib.used_count("bedroom"), 3)
+        self.assertEqual(lib.used_count("bedroom"), 2)
+        self.assertEqual(lib.advance(["bedroom"]), ["bedroom"])      # all three used -> new pass
+        self.assertEqual(lib.current_index("bedroom"), 0)            # back to the first
+        self.assertEqual(lib.used_count("bedroom"), 0)               # marks cleared
+        self.assertEqual(lib.advance(["bedroom"]), [])
+        self.assertEqual(lib.current_index("bedroom"), 1)
+
+    def test_batch_walks_list_and_loops(self):
+        # 12 videos on 5 scenes: the scene taken per video is 1-5, 1-5, 1, 2
+        lib = make(self.tmp, snippets=tuple("ABCDE"))
+        taken = []
+        for _ in range(12):
+            taken.append(lib.current_index("bedroom") + 1)
+            lib.advance(["bedroom"])
+        self.assertEqual(taken, [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2])
+        self.assertEqual(lib.current_index("bedroom"), 2)           # next is scene 3
+
+    def test_single_scene_loops_on_itself(self):
+        lib = make(self.tmp, snippets=("A",))
+        self.assertEqual(lib.advance(["bedroom"]), ["bedroom"])
+        self.assertEqual(lib.current_index("bedroom"), 0)
+        self.assertEqual(lib.render("{{bedroom}}")[0], "A")
+
+    def test_reset_used_clears_marks(self):
+        lib = make(self.tmp)
+        lib.advance(["bedroom"])
+        self.assertEqual(lib.used_count("bedroom"), 1)
         lib.reset_used("bedroom")
         self.assertEqual(lib.used_count("bedroom"), 0)
 
@@ -60,7 +84,7 @@ class SceneTests(unittest.TestCase):
         lib.advance(["bedroom"])          # A already used; next unused is B
         self.assertEqual(lib.current_index("bedroom"), 1)
 
-    def test_advance_shuffle_never_repeats(self):
+    def test_advance_shuffle_never_repeats_within_a_pass(self):
         lib = make(self.tmp, snippets=tuple("ABCDEFGH"))
         lib.set_options(order=ORDER_SHUFFLE)
         seen = [lib.current_index("bedroom")]
@@ -68,7 +92,16 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(lib.advance(["bedroom"]), [])
             seen.append(lib.current_index("bedroom"))
         self.assertEqual(sorted(seen), list(range(8)))
+        last = seen[-1]
+        # pass complete: loops into a fresh pass, never landing on the one just used
         self.assertEqual(lib.advance(["bedroom"]), ["bedroom"])
+        self.assertNotEqual(lib.current_index("bedroom"), last)
+        self.assertEqual(lib.used_count("bedroom"), 0)
+        again = [lib.current_index("bedroom")]
+        for _ in range(7):
+            self.assertEqual(lib.advance(["bedroom"]), [])
+            again.append(lib.current_index("bedroom"))
+        self.assertEqual(sorted(again), list(range(8)))
 
     def test_delete_current_moves_on(self):
         lib = make(self.tmp)
