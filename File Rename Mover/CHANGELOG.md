@@ -5,6 +5,50 @@ All notable changes to File Rename Mover will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-13
+
+Naming ideas from the review, one section at a time: this is the "Naming" section.
+
+### Added
+- **Insert item / Text… buttons** beside the Custom Pattern label. "Insert item" is a menu of every
+  item (Counter, Counter with 3 digits, Year, Month, Day, Date, Time, Date and time, Original name,
+  Base Name, Model, Seed); "Text…" asks for your own text and puts it in as `{alt_text"..."}`, so
+  nobody has to type the quotes. Each goes in at the cursor, with a comma between it and its
+  neighbours, in the style `{alt_text"Christmas"},{year},{month}`.
+- **`{base}`** puts the Base Name box into a Custom Pattern (and the box is required when it is used).
+- **`{counter:3}`** sets how many digits the counter has (1 to 12); `{counter}` stays six. The
+  highest number already in the destination is read with the same number of digits, so a run with
+  `IMG_{counter:3}` continues after `IMG_041.png` and ignores `IMG_000900.png`.
+- **Counter starts at** box next to Pattern Type (numbering, datetime and custom). The first number
+  given out; numbering still continues after the highest number already in the destination when
+  that is higher, so a used number is never handed out again. Saved with the settings and in templates.
+- **`{model}` and `{seed}`** read the ComfyUI metadata saved inside each file (PNG text chunk, or the
+  `prompt` JSON inside WebP/JPEG/MP4 and the rest), with a cut-down copy of the ComfyUI Metadata
+  Viewer's reader (`comfy_metadata.py`). `{model}` is the checkpoint or UNET loader's file name
+  without folder or extension (`flux2_dev_fp8mixed`); `{seed}` is the first sampler's seed (KSampler,
+  SamplerCustom, or the RandomNoise feeding one; a seed wired from another node is followed). A file
+  without ComfyUI metadata, or without the value asked for, is left where it is and marked ✖ in
+  Preview and the run with the reason in plain words; the rest of the batch carries on. The Example
+  line shows `flux2_dev` and `123456789` because there is no real file to read.
+- **Original name clean-up** (new "Original Name" section under Folder Organization, shown for the
+  Prefix and Custom patterns): find and replace (capitals do not matter), letter case (as is, lower,
+  UPPER, Title), and spaces to underscores. Applies wherever the file's own name is used (`{original}`
+  and Prefix); the counter, dates, Base Name and alt text are never touched. The current clean-up is
+  shown in words beside the button, and in the Example line. Saved with the settings and in templates.
+- **"When a new name is already in use"** in Settings: *Use the next free name (adds _2, _3 ...)*,
+  *Skip that file and tell me*, or *Move nothing until the pattern is changed*. It only matters for
+  a pattern without a counter (Prefix, or DateTime with its counter off); a counter always moves on
+  to the next free number. A file is never overwritten whatever is chosen.
+- 58 new tests (`tests/test_naming.py`), 332 in all.
+
+### Changed
+- **A taken name now gets `_2` added by default** instead of the old mix (a name already in the
+  destination was skipped, two files in one run wanting one name stopped the whole run). Preview and
+  the run say "Trip_a.png was already in use, so _2 was added". Choose *Skip* or *Move nothing* in
+  Settings for the old behaviour; *Move nothing* still offers to switch "Include counter" on.
+- Settings dialog is taller (700×520) to hold the new choice. Menus, the spin box and the tool button
+  are styled to match the theme.
+
 ## [3.6.0] - 2026-12-13
 
 ### Added

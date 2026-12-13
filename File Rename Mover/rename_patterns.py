@@ -7,8 +7,16 @@ import html
 import os
 import re
 
+from comfy_metadata import MetadataMissing, read_model_and_seed
 from file_dates import read_file_datetime
 from filename_rules import INVALID_FILENAME_CHARS, invalid_filename_reason
+from name_cleanup import NameCleanup
+
+# Smallest and largest number of digits {counter:N} may ask for
+MIN_PADDING, MAX_PADDING = 1, 12
+
+# What the Example line shows for the items read from a file's ComfyUI metadata
+EXAMPLE_MODEL, EXAMPLE_SEED = "flux2_dev", 123456789
 
 
 class PatternType(Enum):
@@ -99,6 +107,20 @@ def _strftime_regex(fmt: str) -> str:
 
 class RenamePattern:
     """Base class for rename patterns"""
+
+    # How a file's own name is cleaned up before it is used ({original}, Prefix)
+    cleanup: NameCleanup = NameCleanup()
+
+    @property
+    def uses_metadata(self) -> bool:
+        """True when the names need the ComfyUI metadata inside each file."""
+        return False
+
+    def _original_name(self, file_path: Optional[str], fallback: str) -> str:
+        """The file's own name without its extension, after the clean-up steps."""
+        if not file_path:
+            return fallback
+        return self.cleanup.apply(os.path.splitext(os.path.basename(file_path))[0])
 
     @property
     def has_counter(self) -> bool:
@@ -271,8 +293,7 @@ class PrefixPattern(RenamePattern):
         file_path: Optional[str] = None
     ) -> str:
         """Generate filename with prefix"""
-        original_name = os.path.splitext(os.path.basename(file_path))[0] if file_path else base_name
-        return f"{self.prefix}_{original_name}{extension}"
+        return f"{self.prefix}_{self._original_name(file_path, base_name)}{extension}"
 
     def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
         """Match prefix_<anything>.ext (a file that already carries the prefix)"""
@@ -285,14 +306,23 @@ class CustomPattern(RenamePattern):
     # Items a pattern can use. Their names are not case sensitive: the name
     # inside the braces is lower-cased while the pattern is read, so {Year},
     # {YEAR} and {year} are the same item.
-    ITEM_NAMES = ('counter', 'date', 'time', 'datetime', 'year', 'month', 'day', 'original')
+    ITEM_NAMES = (
+        'counter', 'date', 'time', 'datetime', 'year', 'month', 'day',
+        'original', 'base', 'model', 'seed',
+    )
 
     # Items whose value comes from the file's own date
     DATE_ITEMS = frozenset(('date', 'time', 'datetime', 'year', 'month', 'day'))
 
+    # Items read from the ComfyUI metadata inside the file
+    METADATA_ITEMS = frozenset(('model', 'seed'))
+
     # {alt_text"Christmas"} -> the text between the quotes, kept exactly as typed.
     # Anything else in braces is looked up as an item name.
     TOKEN_RE = re.compile(r'\{\s*alt_text\s*"([^"]*)"\s*\}|\{([^{}]*)\}', re.IGNORECASE)
+
+    # {counter:3} -> a three-digit counter
+    COUNTER_RE = re.compile(r'^counter(?:\s*:\s*(\d+))?$')
 
     # Same set FileValidator rejects: these are illegal in Windows file names, and
     # / and \\ would also start a new folder level in the destination path.
@@ -300,18 +330,23 @@ class CustomPattern(RenamePattern):
 
     # Shown under every Custom Pattern box
     HINT = (
-        'Items: {counter}, {date}, {time}, {datetime}, {year}, {month}, {day}, {original}, '
-        '{alt_text"your text"}.  Comma = underscore.  A counter is always added.'
+        'Items: {counter}, {counter:3}, {date}, {time}, {datetime}, {year}, {month}, {day}, '
+        '{original}, {base}, {model}, {seed}, {alt_text"your text"}.  Comma = underscore.  '
+        'A counter is always added.'
     )
 
     # Tooltip of every Custom Pattern box (rich text: a table keeps the two columns lined up)
     _HELP_ITEMS = (
         ('{counter}', '000001, 000002, ...'),
+        ('{counter:3}', '001, 002, ...  (any number of digits from 1 to 12)'),
         ('{date}', '20261213'),
         ('{time}', '143005'),
         ('{datetime}', '20261213_143005'),
         ('{year}  {month}  {day}', '2026  12  13'),
         ('{original}', 'the name the file has now'),
+        ('{base}', 'the Base Name box'),
+        ('{model}', 'the model the image was made with (ComfyUI metadata)'),
+        ('{seed}', 'the seed it was made with (ComfyUI metadata)'),
         ('{alt_text"your text"}', 'your own text, exactly as typed'),
     )
     HELP = (
@@ -324,6 +359,8 @@ class CustomPattern(RenamePattern):
         )
         + '</table>'
         '<p><nobr>Dates and times are the file\'s modified date.</nobr><br>'
+        '<nobr>{model} and {seed} are read from the ComfyUI metadata saved inside the file;</nobr><br>'
+        '<nobr>a file without it is left where it is and the reason is shown.</nobr><br>'
         '<nobr>A comma between items becomes an underscore.</nobr><br>'
         '<nobr>Capital letters in item names do not matter: {Year} is {year}.</nobr></p>'
         '<p><nobr>A counter is always added, so no two files can get the same name.</nobr><br>'
@@ -339,6 +376,8 @@ class CustomPattern(RenamePattern):
         'month': r'\d{2}',
         'day': r'\d{2}',
         'original': r'.+?',
+        'model': r'.+?',
+        'seed': r'\d+',
     }
 
     def __init__(self, pattern_string: str, padding: int = 6):
@@ -347,12 +386,14 @@ class CustomPattern(RenamePattern):
 
         Args:
             pattern_string: Pattern string with placeholders
-            padding: Number of digits for counter
+            padding: Number of digits for the counter when the pattern does
+                not say ({counter:3} asks for three)
 
         Example patterns:
             - "{year}-{month}-{day}_{counter}" -> "2025-11-27_000001"
             - "{date}_{original}" -> "20251127_photo_000001"
-            - "IMG_{counter}_{datetime}" -> "IMG_000001_20251127_143022"
+            - "IMG_{counter:3}_{datetime}" -> "IMG_001_20251127_143022"
+            - "{base}_{model}_{seed}" -> "Holiday_flux2_dev_fp8_1187889454_000001"
             - '{alt_text"Christmas"},{year},{month},{alt_text"MMH3"}'
                   -> "Christmas_2026_01_MMH3_000001"
 
@@ -367,8 +408,9 @@ class CustomPattern(RenamePattern):
         the counter is added to the end of the name.
         """
         self.pattern_string = pattern_string
-        self.padding = padding
-        self._tokens = self.parse(pattern_string)
+        self._tokens, typed_padding = self._parse(pattern_string)
+        self.padding = typed_padding or padding
+        self._metadata: dict = {}  # file path -> (model, seed), read once per file
 
     @classmethod
     def sanitize_alt_text(cls, text: str) -> str:
@@ -402,7 +444,13 @@ class CustomPattern(RenamePattern):
                 ('item', 'year')       an item, its name in lower case
                 ('unknown', '{foo}')   something in braces that is not an item
         """
+        return cls._parse(text, add_counter)[0]
+
+    @classmethod
+    def _parse(cls, text: str, add_counter: bool = True) -> Tuple[List[Tuple[str, str]], int]:
+        """parse() plus the number of digits the first {counter:N} asked for (0 when none did)."""
         tokens: List[Tuple[str, str]] = []
+        padding = 0
         text = (text or '').strip()
         pos = 0
 
@@ -413,7 +461,15 @@ class CustomPattern(RenamePattern):
                 tokens.append(('alt', cls.sanitize_alt_text(match.group(1))))
             else:
                 name = match.group(2).strip().lower()
-                if name in cls.ITEM_NAMES:
+                counter = cls.COUNTER_RE.match(name)
+                if counter and counter.group(1) is not None:
+                    digits = int(counter.group(1))
+                    if MIN_PADDING <= digits <= MAX_PADDING:
+                        tokens.append(('item', 'counter'))
+                        padding = padding or digits
+                    else:
+                        tokens.append(('unknown', match.group(0)))
+                elif name in cls.ITEM_NAMES:
                     tokens.append(('item', name))
                 else:
                     tokens.append(('unknown', match.group(0)))
@@ -427,7 +483,7 @@ class CustomPattern(RenamePattern):
                 tokens.append(('text', '_'))
             tokens.append(('item', 'counter'))
 
-        return tokens
+        return tokens, padding
 
     @staticmethod
     def _literal(text: str) -> str:
@@ -470,6 +526,11 @@ class CustomPattern(RenamePattern):
                         f'{shown} is not written correctly. Alt text needs straight double '
                         f'quotes, with no quote marks inside the text: {{alt_text"your text"}}'
                     )
+                elif inner.startswith('counter'):
+                    problems.append(
+                        f'{shown} is not written correctly. The counter is {{counter}} or '
+                        f'{{counter:3}} for a set number of digits, from {MIN_PADDING} to {MAX_PADDING}.'
+                    )
                 else:
                     problems.append(
                         f'{shown} is not an item. Use {items} or {{alt_text"your text"}}.'
@@ -507,11 +568,35 @@ class CustomPattern(RenamePattern):
 
     @property
     def uses_base_name(self) -> bool:
-        return False
+        return ('item', 'base') in self._tokens
 
     @property
     def uses_file_date(self) -> bool:
         return any(kind == 'item' and value in self.DATE_ITEMS for kind, value in self._tokens)
+
+    @property
+    def uses_metadata(self) -> bool:
+        return any(kind == 'item' and value in self.METADATA_ITEMS for kind, value in self._tokens)
+
+    def _model_and_seed(self, file_path: Optional[str]) -> Tuple[str, str]:
+        """
+        The {model} and {seed} values for a file
+
+        With no file, or a made-up one (the Example line), example values are
+        shown. A real file without ComfyUI metadata, or without the value the
+        pattern asks for, raises MetadataMissing with the reason in plain words.
+        """
+        if not file_path or not os.path.isfile(file_path):
+            return EXAMPLE_MODEL, str(EXAMPLE_SEED)
+        if file_path not in self._metadata:
+            self._metadata[file_path] = read_model_and_seed(file_path)
+        model, seed = self._metadata[file_path]
+        wanted = {value for kind, value in self._tokens if kind == 'item' and value in self.METADATA_ITEMS}
+        if 'model' in wanted and not model:
+            raise MetadataMissing("its ComfyUI metadata names no model, so {model} cannot be filled in")
+        if 'seed' in wanted and seed is None:
+            raise MetadataMissing("its ComfyUI metadata has no seed, so {seed} cannot be filled in")
+        return self.sanitize_alt_text(model or ''), str(seed if seed is not None else '')
 
     def generate_filename(
         self,
@@ -520,14 +605,15 @@ class CustomPattern(RenamePattern):
         counter: int,
         file_path: Optional[str] = None
     ) -> str:
-        """Generate filename with custom pattern"""
+        """
+        Generate filename with custom pattern
+
+        Raises:
+            MetadataMissing: When {model} or {seed} is used and the file has
+                no ComfyUI metadata to read it from
+        """
         # Get datetime (today's date when there is no file or its date cannot be read)
         dt, _readable = read_file_datetime(file_path)
-
-        # Get original name if available
-        original_name = base_name
-        if file_path:
-            original_name = os.path.splitext(os.path.basename(file_path))[0]
 
         values = {
             'counter': str(counter).zfill(self.padding),
@@ -537,8 +623,11 @@ class CustomPattern(RenamePattern):
             'year': dt.strftime('%Y'),
             'month': dt.strftime('%m'),
             'day': dt.strftime('%d'),
-            'original': original_name,
+            'original': self._original_name(file_path, base_name),
+            'base': base_name,
         }
+        if self.uses_metadata:
+            values['model'], values['seed'] = self._model_and_seed(file_path)
 
         # Each part is written once and never re-read, so text that comes from
         # a file name or from alt text is never mistaken for an item or a comma.
@@ -556,6 +645,8 @@ class CustomPattern(RenamePattern):
             elif value == 'counter':
                 parts.append(_counter_regex(self.padding, first=not seen_counter))
                 seen_counter = True
+            elif value == 'base':
+                parts.append(re.escape(base_name))
             else:
                 parts.append(self._ITEM_REGEX[value])
         return _name_regex(''.join(parts), extension)

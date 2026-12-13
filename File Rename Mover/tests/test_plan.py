@@ -113,7 +113,7 @@ def test_one_name_for_several_files_stops_the_whole_run(tmp_path):
     write(os.path.join(src, "d.png"), b"d", FEB)             # this one would have been fine on its own
     before = tree(str(tmp_path))
 
-    renamer = make_renamer(date_pattern(counter=False))
+    renamer = make_renamer(date_pattern(counter=False), name_clash="stop")
     plan = renamer.build_plan(src, dst, ".png", "Base")
     assert [s for s in statuses(plan).values()].count(PlanStatus.CLASH) == 3
     assert "3 files would all be named Base_20260115.png" in plan.blocking_reason
@@ -137,7 +137,7 @@ def test_a_name_that_already_exists_in_the_destination_is_skipped_and_reported(t
     write(os.path.join(src, "a.png"), b"new a")
     write(os.path.join(src, "b.png"), b"new b")
     write(os.path.join(dst, "Trip_a.png"), b"old a")
-    renamer = make_renamer(prefix("Trip"))
+    renamer = make_renamer(prefix("Trip"), name_clash="skip")
     outcome = run(renamer, src, dst)
     assert outcome.moved == 1 and outcome.failed == 1 and not outcome.blocked
     assert tree(dst) == {"Trip_a.png": b"old a", "Trip_b.png": b"new b"}     # nothing overwritten

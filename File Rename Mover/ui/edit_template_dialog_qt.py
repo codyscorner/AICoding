@@ -3,13 +3,15 @@
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QComboBox, QCheckBox,
-    QFileDialog, QMessageBox, QScrollArea, QWidget
+    QFileDialog, QMessageBox, QScrollArea, QWidget, QSpinBox
 )
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
 from typing import TYPE_CHECKING
 
 from rename_patterns import CustomPattern, DateTimeFormat, datetime_label
+from name_cleanup import NameCleanup
+from ui.pattern_builder_qt import NameCleanupRow, PatternInsertBar
 
 if TYPE_CHECKING:
     from ui.main_window_qt import MainWindowQt
@@ -130,11 +132,26 @@ class EditTemplateDialogQt(QDialog):
         pattern_label.setFont(section_font)
         layout.addWidget(pattern_label)
 
-        layout.addWidget(QLabel("Pattern Type:"))
+        type_row = QHBoxLayout()
+        type_row.setSpacing(12)
+        type_col = QVBoxLayout()
+        type_col.addWidget(QLabel("Pattern Type:"))
         self.pattern_type_combo = QComboBox()
         self.pattern_type_combo.addItems(["numbering", "datetime", "prefix", "custom"])
         self.pattern_type_combo.currentTextChanged.connect(self._on_pattern_type_changed)
-        layout.addWidget(self.pattern_type_combo)
+        type_col.addWidget(self.pattern_type_combo)
+        type_row.addLayout(type_col, 3)
+
+        self.counter_start_widget = QWidget()
+        start_col = QVBoxLayout(self.counter_start_widget)
+        start_col.setContentsMargins(0, 0, 0, 0)
+        start_col.addWidget(QLabel("Counter starts at:"))
+        self.counter_start_spin = QSpinBox()
+        self.counter_start_spin.setRange(1, 999_999_999)
+        self.counter_start_spin.setValue(1)
+        start_col.addWidget(self.counter_start_spin)
+        type_row.addWidget(self.counter_start_widget, 2)
+        layout.addLayout(type_row)
 
         # DateTime options (shown when datetime pattern selected)
         self.datetime_options_widget = QWidget()
@@ -158,7 +175,13 @@ class EditTemplateDialogQt(QDialog):
         custom_layout = QVBoxLayout(self.custom_pattern_widget)
         custom_layout.setContentsMargins(0, 5, 0, 0)
 
-        custom_layout.addWidget(QLabel("Custom Pattern:"))
+        self.custom_pattern_entry = QLineEdit()
+        self.insert_bar = PatternInsertBar(self.custom_pattern_entry)
+        label_row = QHBoxLayout()
+        label_row.setSpacing(12)
+        label_row.addWidget(QLabel("Custom Pattern:"))
+        label_row.addWidget(self.insert_bar, 1)
+        custom_layout.addLayout(label_row)
         hint_label = QLabel(CustomPattern.HINT)
         hint_label.setWordWrap(True)
         hint_font = QFont("Arial", 9)
@@ -166,12 +189,16 @@ class EditTemplateDialogQt(QDialog):
         hint_label.setFont(hint_font)
         hint_label.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(hint_label)
-        self.custom_pattern_entry = QLineEdit()
         self.custom_pattern_entry.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(self.custom_pattern_entry)
 
         self.custom_pattern_widget.setVisible(False)
         layout.addWidget(self.custom_pattern_widget)
+
+        # Clean-up of the file's own name (Prefix and {original})
+        self.cleanup_row = NameCleanupRow(stylesheet=self.app.theme.get_stylesheet)
+        self.cleanup_row.setVisible(False)
+        layout.addWidget(self.cleanup_row)
 
         # Folder organization section
         folder_label = QLabel("Folder Organization")
@@ -240,6 +267,11 @@ class EditTemplateDialogQt(QDialog):
 
         self.include_counter_check.setChecked(self.template_data.get("include_counter", True))
         self.custom_pattern_entry.setText(self.template_data.get("custom_pattern", "{counter}"))
+        try:
+            self.counter_start_spin.setValue(max(1, int(self.template_data.get("counter_start", 1))))
+        except (TypeError, ValueError):
+            self.counter_start_spin.setValue(1)
+        self.cleanup_row.set_cleanup(NameCleanup.from_dict(self.template_data.get("name_cleanup")))
 
         # Folder structure
         folder_structure = self.template_data.get("folder_structure", "flat")
@@ -296,6 +328,8 @@ class EditTemplateDialogQt(QDialog):
             self.datetime_options_widget.setVisible(True)
         elif pattern_type == "custom":
             self.custom_pattern_widget.setVisible(True)
+        self.counter_start_widget.setVisible(pattern_type != "prefix")
+        self.cleanup_row.setVisible(pattern_type in ("prefix", "custom"))
 
     def _get_edited_settings(self) -> dict:
         """Get all edited settings as a dictionary"""
@@ -311,7 +345,9 @@ class EditTemplateDialogQt(QDialog):
             "include_counter": self.include_counter_check.isChecked(),
             "folder_structure": self.folder_structure_combo.currentText(),
             "base_name_folder": self.base_name_folder_check.isChecked(),
-            "custom_pattern": self.custom_pattern_entry.text()
+            "custom_pattern": self.custom_pattern_entry.text(),
+            "counter_start": self.counter_start_spin.value(),
+            "name_cleanup": self.cleanup_row.cleanup().to_dict(),
         }
 
     @Slot()

@@ -6,7 +6,7 @@ from datetime import datetime
 import pytest
 
 from filename_rules import invalid_filename_reason
-from helpers import DAY, EXAMPLE, JAN, custom, date_pattern, negative_dates_fail, numbering, prefix, write
+from helpers import DAY, EXAMPLE, JAN, comfy_png, custom, date_pattern, negative_dates_fail, numbering, prefix, write
 from rename_patterns import CustomPattern, DateTimeFormat
 
 
@@ -24,7 +24,7 @@ def test_item_names_are_not_case_sensitive(typed, tmp_path):
 
 @pytest.mark.parametrize("item", CustomPattern.ITEM_NAMES)
 def test_every_item_works_in_capitals(item, tmp_path):
-    photo = write(tmp_path / "photo1.png")
+    photo = comfy_png(tmp_path / "photo1.png")
     lower = name("{" + item + "}", 3, photo)
     assert name("{" + item.upper() + "}", 3, photo) == lower
     assert "{" not in lower                                  # really replaced, not left as text

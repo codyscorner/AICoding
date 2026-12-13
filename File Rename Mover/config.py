@@ -22,6 +22,12 @@ class ConfigManager:
         "folder_structure": "flat",
         "base_name_folder": False,
         "custom_pattern": "{counter}",
+        "counter_start": 1,
+        # Clean-up of the file's own name ({original} and Prefix): see name_cleanup.py
+        "name_cleanup": {"find": "", "replace": "", "case": "as is", "spaces_to_underscores": False},
+        # What to do when a pattern without a counter gives a name that is in use:
+        # "number" adds _2, _3 ..., "skip" leaves the file, "stop" moves nothing
+        "name_clash": "number",
         "verify_hash": False,
         "last_template": "",
         # The folders the form had when it was last used. The "default" folders

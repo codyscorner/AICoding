@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QComboBox, QCheckBox, QListWidget,
     QScrollArea, QFrame, QFileDialog, QMessageBox, QSizePolicy,
-    QProgressBar, QApplication
+    QProgressBar, QApplication, QSpinBox
 )
 from PySide6.QtCore import Qt, Slot, QThread, Signal, QTimer, QSize
 from PySide6.QtGui import QFont, QIcon, QCloseEvent
@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import List, Optional, Callable
 
 from config import ConfigManager
-from file_operations import FileRenamer, FileScanner, RenamePlan, RunOutcome
+from file_operations import FileRenamer, FileScanner, RenamePlan, RunOutcome, IN_DEST, IN_RUN, NAME_CLASH_NUMBER
 from ui.styles_qt import ThemeManager
 from sorting import SortBy, SortOrder
 from rename_patterns import PatternType, DateTimeFormat, PatternFactory, CustomPattern, datetime_label
+from name_cleanup import NameCleanup
+from ui.pattern_builder_qt import NameCleanupRow, PatternInsertBar
 from folder_organization import FolderStructure, FolderOrganizer
 from templates import TemplateManager
 
@@ -147,9 +149,13 @@ class RenameWorker(QThread):
         folder_structure,
         verify_hash: bool,
         base_name_folder: bool = False,
+        counter_start: int = 1,
+        name_clash: str = NAME_CLASH_NUMBER,
         parent=None,
     ):
         super().__init__(parent)
+        self._counter_start = counter_start
+        self._name_clash = name_clash
         self._source_folder = source_folder
         self._dest_folder = dest_folder
         self._extension = extension
@@ -176,6 +182,8 @@ class RenameWorker(QThread):
             folder_structure=self._folder_structure,
             verify_hash=self._verify_hash,
             base_name_folder=self._base_name_folder,
+            counter_start=self._counter_start,
+            name_clash=self._name_clash,
         )
         try:
             outcome = file_renamer.move_and_rename(
@@ -457,12 +465,31 @@ class MainWindowQt(QMainWindow):
         """Create rename pattern options section"""
         parent_layout.addWidget(self._create_section_title("Rename Pattern"))
 
-        # Pattern type
-        parent_layout.addWidget(QLabel("Pattern Type:"))
+        # Pattern type (left) and where the counter starts (right), on one row
+        type_row = QHBoxLayout()
+        type_row.setSpacing(12)
+        type_col = QVBoxLayout()
+        type_col.addWidget(QLabel("Pattern Type:"))
         self.pattern_type_combo = QComboBox()
         self.pattern_type_combo.addItems(["numbering", "datetime", "prefix", "custom"])
         self.pattern_type_combo.currentTextChanged.connect(self._on_pattern_type_changed)
-        parent_layout.addWidget(self.pattern_type_combo)
+        type_col.addWidget(self.pattern_type_combo)
+        type_row.addLayout(type_col, 3)
+
+        self.counter_start_widget = QWidget()
+        start_col = QVBoxLayout(self.counter_start_widget)
+        start_col.setContentsMargins(0, 0, 0, 0)
+        start_col.addWidget(QLabel("Counter starts at:"))
+        self.counter_start_spin = QSpinBox()
+        self.counter_start_spin.setRange(1, 999_999_999)
+        self.counter_start_spin.setValue(1)
+        self.counter_start_spin.setToolTip(
+            "The first number given out. Numbering still continues after the highest number "
+            "already in the destination when that is higher."
+        )
+        start_col.addWidget(self.counter_start_spin)
+        type_row.addWidget(self.counter_start_widget, 2)
+        parent_layout.addLayout(type_row)
 
         # Datetime options frame (shown when datetime pattern selected)
         self.datetime_options_widget = QWidget()
@@ -486,7 +513,14 @@ class MainWindowQt(QMainWindow):
         custom_layout = QVBoxLayout(self.custom_pattern_widget)
         custom_layout.setContentsMargins(0, 5, 0, 0)
 
-        custom_layout.addWidget(QLabel("Custom Pattern:"))
+        # The label shares its row with the insert buttons, so they cost no height
+        self.custom_pattern_entry = QLineEdit()
+        self.insert_bar = PatternInsertBar(self.custom_pattern_entry)
+        label_row = QHBoxLayout()
+        label_row.setSpacing(12)
+        label_row.addWidget(QLabel("Custom Pattern:"))
+        label_row.addWidget(self.insert_bar, 1)
+        custom_layout.addLayout(label_row)
         # Doubles as the place where a problem with the pattern is shown while
         # typing, so it always keeps room for two lines and the form never jumps.
         self.custom_hint_label = self._create_italic_label(CustomPattern.HINT)
@@ -495,7 +529,6 @@ class MainWindowQt(QMainWindow):
         self.custom_hint_label.setMinimumHeight(self.custom_hint_label.fontMetrics().lineSpacing() * 2)
         self.custom_hint_label.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(self.custom_hint_label)
-        self.custom_pattern_entry = QLineEdit()
         self.custom_pattern_entry.setText("{counter}")
         self.custom_pattern_entry.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(self.custom_pattern_entry)
@@ -530,6 +563,18 @@ class MainWindowQt(QMainWindow):
         self.folder_example_label = self._create_italic_label()
         self.folder_example_label.setWordWrap(True)
         parent_layout.addWidget(self.folder_example_label)
+
+        # Clean-up of the file's own name. It lives in this (shorter) column so
+        # the form grows no taller; shown only for the patterns that use the name.
+        self.cleanup_section = QWidget()
+        cleanup_layout = QVBoxLayout(self.cleanup_section)
+        cleanup_layout.setContentsMargins(0, 0, 0, 0)
+        cleanup_layout.setSpacing(10)
+        cleanup_layout.addWidget(self._create_section_title("Original Name"))
+        self.cleanup_row = NameCleanupRow(stylesheet=self.theme.get_stylesheet)
+        cleanup_layout.addWidget(self.cleanup_row)
+        self.cleanup_section.setVisible(False)
+        parent_layout.addWidget(self.cleanup_section)
 
     def _create_buttons(self, parent_layout: QVBoxLayout) -> None:
         """Create action buttons"""
@@ -616,6 +661,8 @@ class MainWindowQt(QMainWindow):
 
         self.include_counter_check.setChecked(self.config.get("include_counter", True))
         self.custom_pattern_entry.setText(self.config.get("custom_pattern", "{counter}"))
+        self.counter_start_spin.setValue(self._as_counter_start(self.config.get("counter_start", 1)))
+        self.cleanup_row.set_cleanup(NameCleanup.from_dict(self.config.get("name_cleanup")))
 
         # Folder structure
         folder_structure = self.config.get("folder_structure", "flat")
@@ -657,6 +704,16 @@ class MainWindowQt(QMainWindow):
         self.datetime_format_combo.currentTextChanged.connect(self._update_example)
         self.include_counter_check.stateChanged.connect(self._update_example)
         self.custom_pattern_entry.textChanged.connect(self._update_example)
+        self.counter_start_spin.valueChanged.connect(self._update_example)
+        self.cleanup_row.changed.connect(self._update_example)
+
+    @staticmethod
+    def _as_counter_start(value) -> int:
+        """A saved start number as an int, 1 when it is missing or odd."""
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return 1
 
     @Slot()
     def _browse_source(self) -> None:
@@ -702,6 +759,8 @@ class MainWindowQt(QMainWindow):
             self.datetime_options_widget.setVisible(True)
         elif pattern_type == "custom":
             self.custom_pattern_widget.setVisible(True)
+        self.counter_start_widget.setVisible(pattern_type != "prefix")
+        self.cleanup_section.setVisible(pattern_type in ("prefix", "custom"))
 
         self._update_example()
 
@@ -780,7 +839,7 @@ class MainWindowQt(QMainWindow):
             example_filename = pattern.generate_filename(
                 base_name,
                 extension,
-                1,
+                self.counter_start_spin.value() if pattern.has_counter else 1,
                 f"{self.EXAMPLE_ORIGINAL}{extension}"
             )
 
@@ -807,6 +866,12 @@ class MainWindowQt(QMainWindow):
 
     def _create_pattern(self, pattern_type: PatternType):
         """Create rename pattern from UI settings"""
+        pattern = self._create_bare_pattern(pattern_type)
+        pattern.cleanup = self.cleanup_row.cleanup()
+        return pattern
+
+    def _create_bare_pattern(self, pattern_type: PatternType):
+        """The pattern the form describes, before the original-name clean-up is attached"""
         if pattern_type == PatternType.NUMBERING:
             return PatternFactory.create_pattern(PatternType.NUMBERING)
 
@@ -925,6 +990,8 @@ class MainWindowQt(QMainWindow):
             "folder_structure": folder_structure,
             "verify_hash": self.config.get("verify_hash", False),
             "base_name_folder": self.base_name_folder_check.isChecked(),
+            "counter_start": self.counter_start_spin.value(),
+            "name_clash": self.config.get("name_clash", NAME_CLASH_NUMBER),
         }
 
     @Slot()
@@ -940,6 +1007,8 @@ class MainWindowQt(QMainWindow):
             sort_order=op["sort_order"],
             folder_structure=op["folder_structure"],
             base_name_folder=op["base_name_folder"],
+            counter_start=op["counter_start"],
+            name_clash=op["name_clash"],
         )
         try:
             # The very plan Move and Rename would carry out
@@ -994,9 +1063,9 @@ class MainWindowQt(QMainWindow):
         for item in plan.invalid:
             lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (Windows cannot use this name: {item.note})")
         for item in plan.clashes:
-            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (another file gets this same name)")
+            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   ({item.note or IN_RUN})")
         for item in plan.taken:
-            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (this name already exists in the destination)")
+            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   ({item.note or IN_DEST})")
         for item in plan.errors:
             lines.append(f"  ✖ {item.source_name}   ({item.note})")
 
@@ -1063,6 +1132,8 @@ class MainWindowQt(QMainWindow):
             "folder_structure": self.folder_structure_combo.currentText(),
             "base_name_folder": self.base_name_folder_check.isChecked(),
             "custom_pattern": self.custom_pattern_entry.text(),
+            "counter_start": self.counter_start_spin.value(),
+            "name_cleanup": self.cleanup_row.cleanup().to_dict(),
         }
 
         self.add_status("Starting move and rename operation...")
@@ -1086,6 +1157,8 @@ class MainWindowQt(QMainWindow):
             folder_structure=folder_structure,
             verify_hash=verify_hash,
             base_name_folder=op["base_name_folder"],
+            counter_start=op["counter_start"],
+            name_clash=op["name_clash"],
         )
         self._worker.status_updated.connect(self.add_status)
         self._worker.progress_updated.connect(self._on_worker_progress)
@@ -1233,7 +1306,9 @@ class MainWindowQt(QMainWindow):
             "include_counter": self.include_counter_check.isChecked(),
             "folder_structure": self.folder_structure_combo.currentText(),
             "base_name_folder": self.base_name_folder_check.isChecked(),
-            "custom_pattern": self.custom_pattern_entry.text()
+            "custom_pattern": self.custom_pattern_entry.text(),
+            "counter_start": self.counter_start_spin.value(),
+            "name_cleanup": self.cleanup_row.cleanup().to_dict(),
         }
 
     def _apply_settings(self, settings: dict) -> None:
@@ -1280,6 +1355,12 @@ class MainWindowQt(QMainWindow):
 
         if "custom_pattern" in settings:
             self.custom_pattern_entry.setText(settings["custom_pattern"] or "{counter}")
+
+        if "counter_start" in settings:
+            self.counter_start_spin.setValue(self._as_counter_start(settings.get("counter_start", 1)))
+
+        if "name_cleanup" in settings:
+            self.cleanup_row.set_cleanup(NameCleanup.from_dict(settings.get("name_cleanup")))
 
         # Update pattern UI visibility
         self._on_pattern_type_changed()

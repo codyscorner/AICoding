@@ -2,11 +2,13 @@
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QFileDialog, QMessageBox, QCheckBox
+    QLineEdit, QPushButton, QFileDialog, QMessageBox, QCheckBox, QComboBox
 )
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
 from typing import TYPE_CHECKING
+
+from file_operations import NAME_CLASH_NUMBER, NAME_CLASH_SKIP, NAME_CLASH_STOP
 
 if TYPE_CHECKING:
     from ui.main_window_qt import MainWindowQt
@@ -14,6 +16,12 @@ if TYPE_CHECKING:
 
 class SettingsDialogQt(QDialog):
     """Settings dialog window (PySide6 version)"""
+
+    NAME_CLASH_LABELS = (
+        (NAME_CLASH_NUMBER, "Use the next free name (adds _2, _3 ...)"),
+        (NAME_CLASH_SKIP, "Skip that file and tell me"),
+        (NAME_CLASH_STOP, "Move nothing until the pattern is changed"),
+    )
 
     def __init__(self, parent, app: 'MainWindowQt'):
         """
@@ -27,7 +35,7 @@ class SettingsDialogQt(QDialog):
         self.app = app
 
         self.setWindowTitle("Settings")
-        self.setFixedSize(700, 380)
+        self.setFixedSize(700, 520)
         self.setModal(True)
 
         # Apply same stylesheet as parent
@@ -97,6 +105,27 @@ class SettingsDialogQt(QDialog):
         hint_label.setFont(hint_font)
         layout.addWidget(hint_label)
 
+        # What happens when a name is already in use
+        layout.addSpacing(10)
+        clash_title = QLabel("When a new name is already in use")
+        clash_title.setFont(safety_font)
+        layout.addWidget(clash_title)
+        self.name_clash_combo = QComboBox()
+        for value, label in self.NAME_CLASH_LABELS:
+            self.name_clash_combo.addItem(label, value)
+        current = self.app.config.get("name_clash", NAME_CLASH_NUMBER)
+        idx = self.name_clash_combo.findData(current)
+        self.name_clash_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        layout.addWidget(self.name_clash_combo)
+        clash_hint = QLabel(
+            "Only patterns without a counter can give a name that is in use (Prefix, or DateTime "
+            "with its counter off); a counter always moves on to the next free number. "
+            "A file is never overwritten whatever is chosen here."
+        )
+        clash_hint.setWordWrap(True)
+        clash_hint.setFont(hint_font)
+        layout.addWidget(clash_hint)
+
         # Add stretch
         layout.addStretch()
 
@@ -145,6 +174,7 @@ class SettingsDialogQt(QDialog):
         self.app.config.set("default_source_folder", self.source_entry.text())
         self.app.config.set("default_destination_folder", self.dest_entry.text())
         self.app.config.set("verify_hash", self.verify_hash_check.isChecked())
+        self.app.config.set("name_clash", self.name_clash_combo.currentData())
         self.app.config.save()
 
         # Update main window fields

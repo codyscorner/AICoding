@@ -77,3 +77,34 @@ def date_pattern(counter: bool = True, fmt: DateTimeFormat = DateTimeFormat.YYYY
 
 def prefix(text: str = "Trip") -> PrefixPattern:
     return PrefixPattern(prefix=text)
+
+
+def comfy_png(path, model="flux2_dev_fp8mixed.safetensors", seed=1187889454, mtime: float = JAN,
+              prompt=None) -> str:
+    """
+    A tiny real PNG carrying a ComfyUI ``prompt`` text chunk, as ComfyUI saves it.
+
+    ``prompt`` replaces the whole API JSON when given; otherwise a loader node
+    with ``model`` and a KSampler with ``seed`` are written (None leaves one out).
+    """
+    import json
+    import struct
+    import zlib
+
+    if prompt is None:
+        prompt = {}
+        if model is not None:
+            prompt["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": model, "weight_dtype": "default"}}
+        if seed is not None:
+            prompt["3"] = {"class_type": "KSampler", "inputs": {"seed": seed, "steps": 20, "model": ["1", 0]}}
+        prompt["9"] = {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    text = b"prompt\x00" + json.dumps(prompt).encode("latin-1", errors="replace")
+    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"tEXt", text)
+            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+    return write(path, data, mtime)

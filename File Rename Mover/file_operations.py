@@ -23,6 +23,17 @@ from filename_rules import INVALID_FILENAME_CHARS, RESERVED_NAMES, invalid_filen
 TEMP_PREFIX = "~frm_"
 TEMP_SUFFIX = ".partial"
 
+# What to do when a pattern without a counter gives a file a name that is
+# already in use (by another file in the same run, or in the destination)
+NAME_CLASH_NUMBER = "number"   # add _2, _3 ... until the name is free
+NAME_CLASH_SKIP = "skip"       # leave that file where it is
+NAME_CLASH_STOP = "stop"       # move nothing until the pattern is changed
+NAME_CLASH_CHOICES = (NAME_CLASH_NUMBER, NAME_CLASH_SKIP, NAME_CLASH_STOP)
+
+# Notes on a plan item whose name is in use, so the summary can tell the two apart
+IN_RUN = "another file in this run gets this same name"
+IN_DEST = "this name already exists in the destination"
+
 
 @dataclass
 class FileOperationResult:
@@ -121,15 +132,24 @@ class RenamePlan:
                 f"which Windows cannot use because {first.note}.{more}"
             )
 
-        clashes = self.clashes
-        if clashes:
-            groups = Counter((os.path.normcase(i.dest_dir), i.new_name.lower()) for i in clashes)
+        in_run = [i for i in self.clashes if i.note != IN_DEST]
+        in_dest = [i for i in self.clashes if i.note == IN_DEST]
+        reasons = []
+        if in_run:
+            groups = Counter((os.path.normcase(i.dest_dir), i.new_name.lower()) for i in in_run)
             (_folder, name_key), size = groups.most_common(1)[0]
-            example = next(i.new_name for i in clashes if i.new_name.lower() == name_key)
-            return (
-                f"{len(clashes)} files would be given a name that another file in this run "
+            example = next(i.new_name for i in in_run if i.new_name.lower() == name_key)
+            reasons.append(
+                f"{len(in_run)} files would be given a name that another file in this run "
                 f"also gets. For example, {size} files would all be named {example}."
             )
+        if in_dest:
+            reasons.append(
+                f"{len(in_dest)} file(s) would be given a name that already exists in the "
+                f"destination, for example {in_dest[0].shown_path}."
+            )
+        if reasons:
+            return " ".join(reasons)
 
         return None
 
@@ -179,6 +199,8 @@ class RunOutcome:
                 return f"{r.source_file}: {r.error_message}"
         if self.plan:
             for item in self.plan.taken:
+                if item.note == IN_RUN:
+                    return f"{item.source_name}: another file in this run also gets the name {item.shown_path}"
                 return f"{item.source_name}: the name {item.shown_path} already exists in the destination"
             for item in self.plan.errors:
                 return f"{item.source_name}: {item.note}"
@@ -383,7 +405,9 @@ class FileRenamer:
         folder_structure: FolderStructure = FolderStructure.FLAT,
         verify_hash: bool = False,
         cancel_check: Optional[Callable[[], bool]] = None,
-        base_name_folder: bool = False
+        base_name_folder: bool = False,
+        counter_start: int = 1,
+        name_clash: str = NAME_CLASH_NUMBER
     ):
         """
         Initialize the file renamer
@@ -400,6 +424,13 @@ class FileRenamer:
             base_name_folder: If True, files go into a ``<base_name>`` folder inside
                 the destination, in front of any date structure
                 (``dest/<base_name>/YYYY/MM/DD``)
+            counter_start: Lowest number the counter may start at. Numbering
+                still continues after the highest number already in the
+                destination when that is higher.
+            name_clash: What to do when a pattern without a counter gives a
+                file a name that is already in use: NAME_CLASH_NUMBER adds
+                _2, _3 ... until it is free; NAME_CLASH_SKIP leaves the file
+                where it is; NAME_CLASH_STOP moves nothing at all
         """
         self.status_callback = status_callback
         self.progress_callback = progress_callback
@@ -412,6 +443,8 @@ class FileRenamer:
         self.folder_structure = folder_structure
         self.verify_hash = verify_hash
         self.base_name_folder = base_name_folder
+        self.counter_start = max(1, int(counter_start or 1))
+        self.name_clash = name_clash if name_clash in NAME_CLASH_CHOICES else NAME_CLASH_NUMBER
         self._created_warned = False  # the "date created" note is shown once per renamer
         self.sorter = FileSorter()
         self.organizer = FolderOrganizer()
@@ -554,7 +587,7 @@ class FileRenamer:
             scan_root,
             name_regex if pattern.has_counter else None
         )
-        counter = plan.highest_existing + 1
+        counter = max(plan.highest_existing + 1, self.counter_start)
 
         state = _PlanState()
         for filename in sorted_files:
@@ -640,14 +673,31 @@ class FileRenamer:
             given_out[key] = item
             return item, counter + 1
 
-        if key in given_out:
-            first = given_out[key]
-            if first.status is PlanStatus.MOVE:
-                first.status = PlanStatus.CLASH
-            return make(PlanStatus.CLASH, new_name), counter
+        # No counter in the pattern: the name-clash choice decides what happens
+        # when the name is already in use
+        if key in given_out or key in on_disk:
+            if self.name_clash == NAME_CLASH_NUMBER:
+                wanted = new_name
+                stem = new_name[:-len(extension)] if new_name.lower().endswith(extension.lower()) else new_name
+                suffix = 2
+                while key in on_disk or key in given_out:
+                    new_name = f"{stem}_{suffix}{extension}"
+                    key = new_name.lower()
+                    suffix += 1
+                why = f"{wanted} was already in use, so _{suffix - 1} was added"
+                item = make(PlanStatus.MOVE, new_name, f"{note}; {why}" if note else why)
+                given_out[key] = item
+                return item, counter
 
-        if key in on_disk:
-            return make(PlanStatus.TAKEN, new_name), counter
+            why = IN_RUN if key in given_out else IN_DEST
+            if self.name_clash == NAME_CLASH_STOP:
+                if key in given_out:
+                    first = given_out[key]
+                    if first.status is PlanStatus.MOVE:
+                        first.status = PlanStatus.CLASH
+                        first.note = IN_RUN
+                return make(PlanStatus.CLASH, new_name, why), counter
+            return make(PlanStatus.TAKEN, new_name, why), counter
 
         item = make(PlanStatus.MOVE, new_name)
         given_out[key] = item
@@ -825,9 +875,14 @@ class FileRenamer:
                 self._log_status(f"Note: {item.source_name}: {item.note}")
 
         for item in plan.taken:
-            self._log_status(
-                f"Skipped: {item.source_name} (the name {item.shown_path} already exists in the destination)"
-            )
+            if item.note == IN_RUN:
+                self._log_status(
+                    f"Skipped: {item.source_name} (another file in this run also gets the name {item.shown_path})"
+                )
+            else:
+                self._log_status(
+                    f"Skipped: {item.source_name} (the name {item.shown_path} already exists in the destination)"
+                )
 
         for item in plan.errors:
             self._log_status(f"Skipped: {item.source_name} ({item.note})")

@@ -233,6 +233,7 @@ def test_a_run_where_every_file_fails_still_ends_with_a_message(qapp, window, bo
     for name in ("a.png", "b.png"):
         write(os.path.join(src, name), b"new")
         write(os.path.join(dst, f"Trip_{name}"), b"old")     # every new name is already taken
+    window.config.set("name_clash", "skip")
     fill(window, src, dst, base="Trip", pattern="prefix")
     run_to_the_end(qapp, window)
 
@@ -249,6 +250,7 @@ def test_some_failures_are_counted_apart_from_the_files_that_moved(qapp, window,
     write(os.path.join(src, "a.png"), b"new a")
     write(os.path.join(src, "b.png"), b"new b")
     write(os.path.join(dst, "Trip_a.png"), b"old a")
+    window.config.set("name_clash", "skip")
     fill(window, src, dst, base="Trip", pattern="prefix")
     run_to_the_end(qapp, window)
 
@@ -287,6 +289,7 @@ def test_one_name_for_several_files_offers_the_counter(qapp, window, boxes, tmp_
         write(os.path.join(src, name), name.encode(), JAN)
     write(os.path.join(src, "d.png"), b"d", FEB)
     before = tree(src)
+    window.config.set("name_clash", "stop")
     fill(window, src, dst, pattern="datetime", counter=False)
 
     boxes.answer = QMessageBox.No
@@ -373,12 +376,13 @@ def test_preview_shows_when_nothing_could_be_moved(window, boxes, tmp_path):
     for name in ("a.png", "b.png", "c.png"):
         write(os.path.join(src, name), mtime=JAN)
     write(os.path.join(src, "d.png"), mtime=FEB)
+    window.config.set("name_clash", "stop")
     fill(window, src, dst, pattern="datetime", counter=False)
 
     window._preview()
     lines = status_lines(window)
     assert lines[0].startswith("Preview: nothing would be moved. 3 of 4 file(s) have a problem")
-    assert sum("another file gets this same name" in line for line in lines) == 3
+    assert sum("another file in this run gets this same name" in line for line in lines) == 3
     kind, title, text = boxes.last
     assert (kind, title) == ("question", "Nothing would be moved")
     assert "3 files would all be named Base_20260115.png" in text

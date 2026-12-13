@@ -2,7 +2,7 @@
 
 A PySide6 (Qt6) desktop app that batch-renames files with sequential numbering and moves them into an organized destination tree, with a dry-run preview, templates, and a dark red theme.
 
-**Current version: 3.6.0**
+**Current version: 3.7.0**
 
 ## Features
 
@@ -10,7 +10,11 @@ A PySide6 (Qt6) desktop app that batch-renames files with sequential numbering a
 - **Extension dropdown from the source folder** — pick a source folder and the Extension box lists every extension actually in it, most common first, file counts on hover (still editable)
 - **Base Name folder** — optional `dest\[Base Name]\year\month\day` layout; any date organization is created inside the Base Name folder
 - **Folder organization** — flat, `YYYY`, `YYYY\MM`, `YYYY\MM\DD`, `YYYY-MM-DD`, or `YYYY-MM`, driven by each file's modified date
-- **Rename patterns** — numbering, datetime (six formats, optional counter), prefix (adds your text in front of each file's own name), or custom with `{counter}`, `{date}`, `{time}`, `{datetime}`, `{year}`, `{month}`, `{day}`, `{original}` and `{alt_text"your text"}`
+- **Rename patterns** — numbering, datetime (six formats, optional counter), prefix (adds your text in front of each file's own name), or custom with `{counter}`, `{counter:3}`, `{date}`, `{time}`, `{datetime}`, `{year}`, `{month}`, `{day}`, `{original}`, `{base}`, `{model}`, `{seed}` and `{alt_text"your text"}`; "Insert item" and "Text…" buttons put them in for you
+- **`{model}` and `{seed}` from ComfyUI metadata** — read from the prompt ComfyUI saves inside every output file (PNG, WebP, JPEG, MP4 …); a file without it is left alone and the reason shown
+- **Counter starts at** — the first number given out (numbering still continues after the highest number already in the destination)
+- **Original name clean-up** — find and replace, letter case, spaces to underscores, for the Prefix pattern and `{original}`
+- **When a new name is already in use** (Settings) — add `_2`, `_3` … (default), skip the file, or move nothing; a file is never overwritten
 - **Custom patterns that cannot go wrong** — item names are not case sensitive, a comma between items becomes an underscore, a counter is always added so no two files get the same name, and the pattern is checked while you type (a character a file name cannot contain, an unknown item or an empty box is explained under the box and nothing runs until it is fixed)
 - **Sorting** — by name, date modified, date created, or size; ascending or descending
 - **Preview (dry run)** — shows the exact plan the run will carry out, as `original → [Base Name]\yyyy\mm\dd\new_name`, without touching a file
@@ -67,7 +71,7 @@ The app lands in `dist\FileRenameMover\` (a one-folder build: `FileRenameMover.e
 
 | File | Purpose |
 |------|---------|
-| `Filemove_config.json` | Default and last-used folders, extension, base name, pattern, sorting, folder organization, Base Name folder flag, hash verification |
+| `Filemove_config.json` | Default and last-used folders, extension, base name, pattern, counter start, original-name clean-up, sorting, folder organization, Base Name folder flag, hash verification, name-clash choice |
 | `Filemove_templates.json` | Saved templates |
 | `combo_arrow_<colour>.png` | The drop-down arrow, drawn once |
 
@@ -83,6 +87,8 @@ File Rename Mover/
 ├── templates.py                   # TemplateManager
 ├── file_operations.py             # FileValidator, FileScanner, FileRenamer (plan, then move)
 ├── rename_patterns.py             # Numbering / DateTime / Prefix / Custom patterns
+├── comfy_metadata.py              # {model} and {seed}: the ComfyUI prompt saved inside a file
+├── name_cleanup.py                # Original-name clean-up (find/replace, case, spaces)
 ├── filename_rules.py              # What Windows accepts as a file name
 ├── file_dates.py                  # A file's date, with a fallback when it cannot be read
 ├── sorting.py                     # FileSorter
@@ -90,7 +96,8 @@ File Rename Mover/
 ├── tests/                         # pytest suite: patterns, plan, moving, window
 ├── ui/
 │   ├── main_window_qt.py          # Main window, ExtensionCombo, RenameWorker thread
-│   ├── settings_dialog_qt.py      # Default folders, hash verification
+│   ├── settings_dialog_qt.py      # Default folders, hash verification, name-clash choice
+│   ├── pattern_builder_qt.py      # Insert item / Text… buttons, clean-up dialog
 │   ├── save_template_dialog_qt.py
 │   ├── edit_template_dialog_qt.py
 │   ├── manage_templates_dialog_qt.py
@@ -115,11 +122,17 @@ With **Folder named after Base Name** on, only `dest\[Base Name]` is scanned, so
 python -m pytest
 ```
 
-271 tests cover the patterns, the plan, moving files, the window and the saved files. They create their own files in a temporary folder and run without a display.
+332 tests cover the patterns, the plan, moving files, the window, the saved files and the naming features. They create their own files in a temporary folder and run without a display.
 
 ## Recent Changes
 
 Full history in [CHANGELOG.md](CHANGELOG.md).
+
+### 3.7.0 — 2026-12-13
+- Custom Pattern: "Insert item" menu and "Text…" button put any item or your own text in at the cursor; new items `{base}`, `{counter:3}` (1 to 12 digits), `{model}` and `{seed}` (from the ComfyUI metadata inside the file; a file without it is left alone and the reason shown)
+- "Counter starts at" box; "Original name clean-up" (find/replace, case, spaces → `_`) for Prefix and `{original}`; both saved in templates
+- Settings: "When a new name is already in use" — add `_2` (new default), skip the file, or move nothing
+- A copy of this list is in the review page; 332 tests
 
 ### 3.6.0 — 2026-12-13
 - Custom Pattern: new `{alt_text"text"}` item inserts your own text, e.g. `{alt_text"Christmas"},{year},{month},{alt_text"MMH3"}` gives `Christmas_2026_01_MMH3_000001.png`; characters that are illegal in file names or would add a folder level (`/ \ : * ? " < > |`) are stripped from the text

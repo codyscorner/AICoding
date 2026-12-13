@@ -351,6 +351,61 @@ class DarkRedTheme(Theme):
                 background-color: {self.colors['background']};
             }}
 
+            /* Spin Box (Counter starts at) */
+            QSpinBox {{
+                background-color: {self.colors['input_bg']};
+                color: {self.colors['input_fg']};
+                border: 1px solid {self.colors['border']};
+                border-radius: 3px;
+                padding: 5px;
+                min-height: 20px;
+            }}
+
+            QSpinBox:focus {{
+                border: 1px solid {self.colors['foreground']};
+            }}
+
+            /* Tool button with a menu (Insert item) */
+            QToolButton {{
+                background-color: {self.colors['button_bg']};
+                color: {self.colors['button_fg']};
+                border: none;
+                border-radius: 3px;
+                padding: 5px 10px;
+                font-size: 10pt;
+            }}
+
+            QToolButton:hover {{
+                background-color: {self.colors['button_hover']};
+            }}
+
+            QToolButton::menu-indicator {{
+                image: none;
+                width: 0px;
+            }}
+
+            QMenu {{
+                background-color: {self.colors['input_bg']};
+                color: {self.colors['input_fg']};
+                border: 1px solid {self.colors['border']};
+                padding: 4px;
+            }}
+
+            QMenu::item {{
+                padding: 5px 24px 5px 12px;
+            }}
+
+            QMenu::item:selected {{
+                background-color: {self.colors['select_bg']};
+                color: {self.colors['select_fg']};
+            }}
+
+            QMenu::separator {{
+                height: 1px;
+                background: {self.colors['border']};
+                margin: 4px 8px;
+            }}
+
             /* Tool Tip */
             QToolTip {{
                 background-color: {self.colors['input_bg']};
