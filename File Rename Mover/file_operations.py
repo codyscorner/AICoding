@@ -16,6 +16,7 @@ from rename_patterns import RenamePattern, NumberingPattern
 from folder_organization import FolderOrganizer, FolderStructure
 from file_dates import copy_creation_date, read_file_datetime
 from filename_rules import INVALID_FILENAME_CHARS, RESERVED_NAMES, invalid_filename_reason
+from undo_log import UndoLog
 
 # A copy to another drive is written as ~frm_<id>.partial next to its destination
 # and only given its real name once it is complete and checked. Anything with
@@ -33,6 +34,21 @@ NAME_CLASH_CHOICES = (NAME_CLASH_NUMBER, NAME_CLASH_SKIP, NAME_CLASH_STOP)
 # Notes on a plan item whose name is in use, so the summary can tell the two apart
 IN_RUN = "another file in this run gets this same name"
 IN_DEST = "this name already exists in the destination"
+
+
+def human_size(size: int) -> str:
+    """A byte count in plain words: 512 bytes, 3.2 MB, 1.08 GB."""
+    size = max(0, int(size))
+    if size < 1024:
+        return f"{size} bytes"
+    value = float(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            break
+    if unit == "GB" or unit == "TB":
+        return f"{value:.2f} {unit}"
+    return f"{value:.1f} {unit}" if value < 100 else f"{value:.0f} {unit}"
 
 
 @dataclass
@@ -64,6 +80,7 @@ class PlanItem:
     new_name: str = ""
     subfolder: str = ""
     note: str = ""
+    size: int = 0            # bytes, for the free-space check
 
     @property
     def shown_path(self) -> str:
@@ -86,6 +103,12 @@ class RenamePlan:
     items: List[PlanItem] = field(default_factory=list)
     highest_existing: int = 0
     leftover_temp_files: List[str] = field(default_factory=list)
+    # Free-space check, only for a move to another drive (a move within one
+    # drive is a rename and takes no room)
+    cross_drive: bool = False
+    space_needed: int = 0                 # bytes the planned moves add up to
+    space_free: Optional[int] = None      # bytes free on the destination drive (None: unknown)
+    dest_drive: str = ""                  # "D:" or "\\\\nas\\share", for the message
 
     def with_status(self, status: PlanStatus) -> List[PlanItem]:
         return [item for item in self.items if item.status is status]
@@ -151,7 +174,34 @@ class RenamePlan:
         if reasons:
             return " ".join(reasons)
 
+        if self.space_short:
+            return self.space_short
+
         return None
+
+    @property
+    def space_short(self) -> Optional[str]:
+        """Why the destination drive cannot take the files, or None when it can (or it is unknown)."""
+        if not self.cross_drive or self.space_free is None or not self.moves:
+            return None
+        if self.space_needed <= self.space_free:
+            return None
+        drive = self.dest_drive or self.dest_folder
+        return (
+            f"The {len(self.moves)} file(s) to move need {human_size(self.space_needed)}, "
+            f"but the destination drive ({drive}) has only {human_size(self.space_free)} free."
+        )
+
+    @property
+    def space_line(self) -> Optional[str]:
+        """One line about room on the destination drive, for a move to another drive."""
+        if not self.cross_drive or not self.moves:
+            return None
+        free = "unknown" if self.space_free is None else human_size(self.space_free)
+        return (
+            f"Moving to another drive: the files need {human_size(self.space_needed)}; "
+            f"{free} free on {self.dest_drive or 'the destination drive'}"
+        )
 
 
 @dataclass
@@ -204,6 +254,30 @@ class RunOutcome:
                 return f"{item.source_name}: the name {item.shown_path} already exists in the destination"
             for item in self.plan.errors:
                 return f"{item.source_name}: {item.note}"
+        return None
+
+
+@dataclass
+class UndoOutcome:
+    """What "Undo last run" did"""
+    results: List[FileOperationResult] = field(default_factory=list)   # one per move put back (or not)
+    remaining: List[Tuple[str, str]] = field(default_factory=list)     # (from, to) still not put back
+    removed_dirs: List[str] = field(default_factory=list)              # empty folders the run had made
+    cancelled: bool = False
+
+    @property
+    def put_back(self) -> int:
+        return sum(1 for r in self.results if r.success)
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for r in self.results if not r.success)
+
+    @property
+    def first_error(self) -> Optional[str]:
+        for r in self.results:
+            if not r.success:
+                return f"{r.source_file}: {r.error_message}"
         return None
 
 
@@ -407,7 +481,8 @@ class FileRenamer:
         cancel_check: Optional[Callable[[], bool]] = None,
         base_name_folder: bool = False,
         counter_start: int = 1,
-        name_clash: str = NAME_CLASH_NUMBER
+        name_clash: str = NAME_CLASH_NUMBER,
+        undo_log: Optional[UndoLog] = None
     ):
         """
         Initialize the file renamer
@@ -431,7 +506,10 @@ class FileRenamer:
                 file a name that is already in use: NAME_CLASH_NUMBER adds
                 _2, _3 ... until it is free; NAME_CLASH_SKIP leaves the file
                 where it is; NAME_CLASH_STOP moves nothing at all
+            undo_log: Where every completed move is written down, so the run
+                can be undone later; None keeps no record
         """
+        self.undo_log = undo_log
         self.status_callback = status_callback
         self.progress_callback = progress_callback
         self.cancel_check = cancel_check
@@ -507,6 +585,60 @@ class FileRenamer:
         except OSError:
             pass
         return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
+    @staticmethod
+    def _existing_ancestor(path: str) -> str:
+        """``path`` or its nearest parent that exists (the destination may not exist yet)."""
+        current = os.path.abspath(path)
+        while not os.path.exists(current):
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        return current
+
+    @staticmethod
+    def _same_drive(first: str, second: str) -> bool:
+        """
+        True when both paths are on one volume, so a move is a plain rename.
+
+        The volume is compared by ``st_dev`` (on Windows, the volume serial
+        number), which also tells apart two folders that only look alike, such
+        as a mapped drive and its UNC path. When that cannot be read, the drive
+        letters decide.
+        """
+        a = FileRenamer._existing_ancestor(first)
+        b = FileRenamer._existing_ancestor(second)
+        try:
+            dev_a, dev_b = os.stat(a).st_dev, os.stat(b).st_dev
+            if dev_a and dev_b:
+                return dev_a == dev_b
+        except OSError:
+            pass
+        return os.path.normcase(os.path.splitdrive(a)[0]) == os.path.normcase(os.path.splitdrive(b)[0])
+
+    @staticmethod
+    def _free_space(folder: str) -> Optional[int]:
+        """Bytes free on the drive that holds ``folder``, or None when it cannot be read."""
+        try:
+            return shutil.disk_usage(FileRenamer._existing_ancestor(folder)).free
+        except OSError:
+            return None
+
+    @staticmethod
+    def _drive_name(folder: str) -> str:
+        """``D:`` or ``\\\\nas\\share`` for a message; the folder itself when there is no drive part."""
+        drive = os.path.splitdrive(os.path.abspath(folder))[0]
+        return drive or folder
+
+    def _check_space(self, plan: RenamePlan) -> None:
+        """Add up what a move to another drive needs and what the drive has."""
+        if self._same_drive(plan.source_folder, plan.dest_folder):
+            return
+        plan.cross_drive = True
+        plan.dest_drive = self._drive_name(plan.dest_folder)
+        plan.space_needed = sum(item.size for item in plan.moves)
+        plan.space_free = self._free_space(plan.dest_folder)
 
     @staticmethod
     def _names_in(folder: str, listings: Dict[str, Set[str]]) -> Set[str]:
@@ -599,6 +731,7 @@ class FileRenamer:
                 item = PlanItem(filename, source_path, PlanStatus.ERROR, note=str(e))
             plan.items.append(item)
 
+        self._check_space(plan)
         return plan
 
     def _plan_one(
@@ -632,6 +765,11 @@ class FileRenamer:
             state.in_place[dest_dir] = self._same_folder(dest_dir, plan.source_folder)
         in_place = state.in_place[dest_dir]
 
+        try:
+            size = os.path.getsize(source_path)
+        except OSError:
+            size = 0
+
         def make(status: PlanStatus, new_name: str, why: str = "") -> PlanItem:
             return PlanItem(
                 source_name=filename,
@@ -640,7 +778,8 @@ class FileRenamer:
                 dest_dir=dest_dir,
                 new_name=new_name,
                 subfolder=subfolder,
-                note=why or note
+                note=why or note,
+                size=size
             )
 
         # Already named by this pattern and already where it belongs
@@ -817,12 +956,31 @@ class FileRenamer:
         if not self._try_rename(source_path, dest_path):
             self._copy_then_delete(source_path, dest_path)
 
+    @staticmethod
+    def _ensure_dir(folder: str) -> List[str]:
+        """Create ``folder`` (and its parents); return the folders that were made, outermost first."""
+        made: List[str] = []
+        current = os.path.abspath(folder)
+        while not os.path.exists(current):
+            made.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        os.makedirs(folder, exist_ok=True)
+        made.reverse()
+        return made
+
     def _move_one(self, item: PlanItem) -> FileOperationResult:
         """Carry out one planned move and report how it went."""
         dest_path = os.path.join(item.dest_dir, item.new_name)
         try:
-            os.makedirs(item.dest_dir, exist_ok=True)
+            made = self._ensure_dir(item.dest_dir)
+            if self.undo_log is not None:
+                self.undo_log.add_dirs(made)
             self._move_file(item.source_path, dest_path)
+            if self.undo_log is not None:
+                self.undo_log.add(item.source_path, dest_path)
 
             if item.subfolder:
                 self._log_status(f"Moved: {item.source_name} → {item.shown_path}")
@@ -887,6 +1045,9 @@ class FileRenamer:
         for item in plan.errors:
             self._log_status(f"Skipped: {item.source_name} ({item.note})")
 
+        if plan.space_line:
+            self._log_status(plan.space_line)
+
     def move_and_rename(
         self,
         source_folder: str,
@@ -898,8 +1059,9 @@ class FileRenamer:
         Move and rename files from source to destination
 
         The whole batch is planned first (see ``build_plan``) and then carried
-        out exactly as planned. This method does not raise: whatever happens is
-        described in the returned outcome so the user can always be told.
+        out exactly as planned (see ``run_plan``). This method does not raise:
+        whatever happens is described in the returned outcome so the user can
+        always be told.
 
         Args:
             source_folder: Source folder path
@@ -911,12 +1073,33 @@ class FileRenamer:
             RunOutcome with the plan, the result of every move, and the reason
             if nothing was moved or the run ended early
         """
-        outcome = RunOutcome()
         try:
             self._log_status(f"Scanning source folder for {extension} files...")
             plan = self.build_plan(source_folder, dest_folder, extension, base_name)
-            outcome.plan = plan
+        except ValueError as e:
+            # An input the form should have refused: nothing has been touched
+            self._log_status(f"Nothing was moved. {e}")
+            return RunOutcome(blocked=str(e))
+        except Exception as e:
+            self._log_status(f"Error: {e}")
+            return RunOutcome(stopped=str(e))
+        return self.run_plan(plan)
 
+    def run_plan(self, plan: RenamePlan) -> RunOutcome:
+        """
+        Carry out a plan exactly as it stands
+
+        This is what the Run button on the Preview does: the rows the user
+        looked at are the moves made, with nothing worked out afresh. A file
+        that has changed since the plan was made simply fails on its own (a
+        file is never replaced) and the rest carry on.
+
+        Returns:
+            RunOutcome with the plan, the result of every move, and the reason
+            if nothing was moved or the run ended early
+        """
+        outcome = RunOutcome(plan=plan)
+        try:
             if not plan.items:
                 self._log_status(f"No files found with extension '{plan.extension}' in source folder")
                 return outcome
@@ -929,6 +1112,8 @@ class FileRenamer:
                 return outcome
 
             moves = plan.moves
+            if self.undo_log is not None and moves:
+                self.undo_log.start(plan.source_folder, plan.dest_folder)
             for index, item in enumerate(moves, 1):
                 if self.cancel_check and self.cancel_check():
                     outcome.cancelled = True
@@ -938,11 +1123,6 @@ class FileRenamer:
                 self._report_progress(index, len(moves), item.source_name)
                 outcome.results.append(self._move_one(item))
 
-        except ValueError as e:
-            # An input the form should have refused: nothing has been touched
-            outcome.blocked = str(e)
-            self._log_status(f"Nothing was moved. {e}")
-            return outcome
         except Exception as e:
             outcome.stopped = str(e)
             self._log_status(f"Error: {e}")
@@ -950,5 +1130,65 @@ class FileRenamer:
         self._log_status(
             f"Operation completed: {outcome.moved} files moved, "
             f"{outcome.kept} already named, {outcome.failed} errors"
+        )
+        return outcome
+
+    # ── undo ─────────────────────────────────────────────────────────────────
+
+    def undo(self, log: UndoLog) -> UndoOutcome:
+        """
+        Put the files of the last run back where they came from
+
+        The moves are undone last-first, each with the same never-replace move
+        as the run itself, so a file that has since appeared under the old
+        name is left alone and reported. Folders the run created are removed
+        if undo leaves them empty. The log keeps whatever could not be put
+        back, so undo can be tried again.
+
+        Returns:
+            UndoOutcome with one result per move and what is still outstanding
+        """
+        outcome = UndoOutcome()
+        moves = log.moves
+        created_dirs = log.created_dirs
+        remaining: List[Tuple[str, str]] = []
+        self._log_status(f"Undoing the run of {log.when}: putting {len(moves)} file(s) back...")
+
+        for index, (source_path, dest_path) in enumerate(reversed(moves), 1):
+            if self.cancel_check and self.cancel_check():
+                outcome.cancelled = True
+                self._log_status("Undo cancelled by user")
+                remaining.extend(moves[:len(moves) - index + 1])   # the ones not reached
+                break
+
+            self._report_progress(index, len(moves), os.path.basename(dest_path))
+            name = os.path.basename(dest_path)
+            try:
+                if not os.path.lexists(dest_path):
+                    raise FileNotFoundError("it is no longer there")
+                self._ensure_dir(os.path.dirname(source_path))
+                self._move_file(dest_path, source_path)
+                self._log_status(f"Put back: {name} → {os.path.basename(source_path)}")
+                outcome.results.append(FileOperationResult(True, name, source_path))
+            except Exception as e:
+                self._log_status(f"Not put back: {name}: {e}")
+                outcome.results.append(FileOperationResult(False, name, error_message=str(e)))
+                remaining.append((source_path, dest_path))
+
+        remaining.sort(key=lambda pair: moves.index(pair))
+        outcome.remaining = remaining
+
+        if not remaining:
+            # Deepest folders first, so a tree the run made comes away whole
+            for folder in sorted(created_dirs, key=len, reverse=True):
+                try:
+                    os.rmdir(folder)      # refuses a folder with anything in it
+                    outcome.removed_dirs.append(folder)
+                except OSError:
+                    pass
+        log.keep_only(remaining)
+
+        self._log_status(
+            f"Undo completed: {outcome.put_back} file(s) put back, {outcome.failed} not put back"
         )
         return outcome

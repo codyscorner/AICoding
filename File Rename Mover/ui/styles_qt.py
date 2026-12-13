@@ -258,6 +258,41 @@ class DarkRedTheme(Theme):
                 background-color: {self.colors['accent']};
             }}
 
+            /* Table (the Preview) */
+            QTableWidget {{
+                background-color: {self.colors['input_bg']};
+                color: {self.colors['input_fg']};
+                border: 1px solid {self.colors['border']};
+                border-radius: 3px;
+                gridline-color: {self.colors['border']};
+                selection-background-color: {self.colors['select_bg']};
+                selection-color: {self.colors['select_fg']};
+            }}
+
+            QTableWidget::item {{
+                padding: 3px 6px;
+            }}
+
+            QTableWidget::item:selected {{
+                background-color: {self.colors['select_bg']};
+                color: {self.colors['select_fg']};
+            }}
+
+            QHeaderView::section {{
+                background-color: {self.colors['accent']};
+                color: {self.colors['foreground']};
+                font-weight: bold;
+                padding: 4px 6px;
+                border: none;
+                border-right: 1px solid {self.colors['border']};
+                border-bottom: 1px solid {self.colors['border']};
+            }}
+
+            QTableCornerButton::section {{
+                background-color: {self.colors['accent']};
+                border: none;
+            }}
+
             /* Text Edit */
             QTextEdit {{
                 background-color: {self.colors['input_bg']};

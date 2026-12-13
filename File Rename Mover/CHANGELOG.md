@@ -5,6 +5,40 @@ All notable changes to File Rename Mover will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.0] - 2026-12-13
+
+Safety ideas from the review, one section at a time: this is the "Safety" section (the three
+items still open; stable numbers and true renames were done in 3.6.0).
+
+### Added
+- **Preview as a table.** Preview now opens a window with one row per file: Old name, New name and
+  Status, with a coloured ● in front of the status (green: will be moved; amber: moved with
+  something to know, e.g. `_2` added; grey: already named, left alone; red: will not be moved).
+  Rows with a problem are listed first and highlighted. The summary above the table says how many
+  files would move and where, how the numbering continues, and (for a move to another drive) how
+  much room the files need and how much the drive has. The **Move and Rename** button on the table
+  carries out exactly the rows shown, nothing is worked out afresh; a file that has changed since
+  the preview simply fails on its own and is reported. When nothing can be moved, the button is
+  greyed out and the reason is written under the table. The status list still gets the same lines
+  as before.
+- **Undo last run.** Every completed move is written to `Filemove_last_run.json` next to the EXE
+  the moment it finishes (so a crash halfway still leaves an exact record). The new **Undo last
+  run** button (greyed out when there is no run on record; its tooltip says what it would put back)
+  asks first, then moves each file back under its old name, last file first, with the same
+  never-replace move the run uses: a file whose old name is in use again is left where it is and
+  reported, and stays on record so Undo can be tried again once the clash is cleared. Folders the
+  run created are removed if undo leaves them empty. Undo can be cancelled, shows progress, and
+  ends with a summary. A new run replaces the record of the one before it.
+- **Free-space check.** For a move to another drive (checked by volume, not by drive letter), the
+  size of the files that will move is added up and compared with the room on the destination drive
+  before anything is copied. Too little room blocks the whole run, in Preview and in Move and
+  Rename, with the sizes in plain words ("need 12.3 GB, only 4.1 GB free"). A move within one drive
+  is a rename and needs no room, so it is not checked.
+
+### Changed
+- `FileRenamer.move_and_rename` is now `build_plan` + `run_plan(plan)`; the worker runs a given
+  plan when it has one. 363 tests (31 new in `tests/test_safety.py`).
+
 ## [3.7.0] - 2026-12-13
 
 Naming ideas from the review, one section at a time: this is the "Naming" section.

@@ -2,7 +2,7 @@
 
 A PySide6 (Qt6) desktop app that batch-renames files with sequential numbering and moves them into an organized destination tree, with a dry-run preview, templates, and a dark red theme.
 
-**Current version: 3.7.0**
+**Current version: 3.8.0**
 
 ## Features
 
@@ -17,7 +17,9 @@ A PySide6 (Qt6) desktop app that batch-renames files with sequential numbering a
 - **When a new name is already in use** (Settings) — add `_2`, `_3` … (default), skip the file, or move nothing; a file is never overwritten
 - **Custom patterns that cannot go wrong** — item names are not case sensitive, a comma between items becomes an underscore, a counter is always added so no two files get the same name, and the pattern is checked while you type (a character a file name cannot contain, an unknown item or an empty box is explained under the box and nothing runs until it is fixed)
 - **Sorting** — by name, date modified, date created, or size; ascending or descending
-- **Preview (dry run)** — shows the exact plan the run will carry out, as `original → [Base Name]\yyyy\mm\dd\new_name`, without touching a file
+- **Preview (dry run)** — a table with one row per file (Old name, New name, Status with a coloured ●), problem rows first and highlighted; its own **Move and Rename** button carries out exactly the rows shown; the status list gets the same plan as `original → [Base Name]\yyyy\mm\dd\new_name`
+- **Undo last run** — every completed move is written to `Filemove_last_run.json` next to the EXE as it happens; the button puts the files back under their old names (last first, never replacing a file), removes the empty folders the run made, and keeps on record anything it could not put back so it can be tried again
+- **Free-space check** — a move to another drive is refused before anything is copied when the files need more room than the destination drive has
 - **Run it again any time** — with the same folder as source and destination, files that already fit the pattern are left alone and only new arrivals are named
 - **Threaded operation** — progress bar, per-file status, Cancel button; UI stays responsive; closing the window mid-run asks first, finishes the current file, then closes
 - **Safe moves** — a true rename within one drive (instant, keeps "date created"); to another drive (or a network share) the file is copied under a temporary name, given the original's "date created" and checked, and only then is the original deleted; optional hash check of every copy in Settings; never overwrites an existing file; nothing moves at all if the pattern would give a bad or duplicate name
@@ -39,7 +41,7 @@ Sorting Options    Sort by [name ▾]            Order [asc ▾]
 Rename Pattern     Pattern Type [numbering ▾]  Folder Organization  Organize into [year_month_day ▾]
                                                [x] Folder named after Base Name
                                                Example: dest_folder\Vacation\2025\11\27\
-[Preview] [Move and Rename] [Cancel] [Settings]
+[Preview] [Move and Rename] [Cancel] [Undo last run] [Settings]
 Status             (fills the rest of the window)
 ```
 
@@ -73,6 +75,7 @@ The app lands in `dist\FileRenameMover\` (a one-folder build: `FileRenameMover.e
 |------|---------|
 | `Filemove_config.json` | Default and last-used folders, extension, base name, pattern, counter start, original-name clean-up, sorting, folder organization, Base Name folder flag, hash verification, name-clash choice |
 | `Filemove_templates.json` | Saved templates |
+| `Filemove_last_run.json` | The moves of the last run, for Undo last run; removed once everything is put back |
 | `combo_arrow_<colour>.png` | The drop-down arrow, drawn once |
 
 The first two are created on first run. If one is ever damaged it is kept as `<name>.damaged_<date>_<time>` and the app tells you; it is never silently replaced.
@@ -85,7 +88,8 @@ File Rename Mover/
 ├── config.py                      # ConfigManager (JSON next to the EXE)
 ├── json_files.py                  # Safe reading / atomic writing of the JSON files
 ├── templates.py                   # TemplateManager
-├── file_operations.py             # FileValidator, FileScanner, FileRenamer (plan, then move)
+├── file_operations.py             # FileValidator, FileScanner, FileRenamer (plan, run, undo; free-space check)
+├── undo_log.py                    # The last run's moves, written as they happen, for Undo last run
 ├── rename_patterns.py             # Numbering / DateTime / Prefix / Custom patterns
 ├── comfy_metadata.py              # {model} and {seed}: the ComfyUI prompt saved inside a file
 ├── name_cleanup.py                # Original-name clean-up (find/replace, case, spaces)
@@ -95,7 +99,8 @@ File Rename Mover/
 ├── folder_organization.py         # FolderOrganizer (date tree + Base Name folder)
 ├── tests/                         # pytest suite: patterns, plan, moving, window
 ├── ui/
-│   ├── main_window_qt.py          # Main window, ExtensionCombo, RenameWorker thread
+│   ├── main_window_qt.py          # Main window, ExtensionCombo, RenameWorker + UndoWorker threads
+│   ├── preview_dialog_qt.py       # The Preview table with its own Move and Rename button
 │   ├── settings_dialog_qt.py      # Default folders, hash verification, name-clash choice
 │   ├── pattern_builder_qt.py      # Insert item / Text… buttons, clean-up dialog
 │   ├── save_template_dialog_qt.py
@@ -122,11 +127,17 @@ With **Folder named after Base Name** on, only `dest\[Base Name]` is scanned, so
 python -m pytest
 ```
 
-332 tests cover the patterns, the plan, moving files, the window, the saved files and the naming features. They create their own files in a temporary folder and run without a display.
+363 tests cover the patterns, the plan, moving files, the window, the saved files, the naming features, the Preview table, Undo and the free-space check. They create their own files in a temporary folder and run without a display.
 
 ## Recent Changes
 
 Full history in [CHANGELOG.md](CHANGELOG.md).
+
+### 3.8.0 — 2026-12-13
+- Preview is a table (Old name, New name, Status ●) with problem rows first; its Move and Rename button runs exactly what is shown
+- Undo last run: moves are logged to `Filemove_last_run.json` as they happen; the button puts them back, never replacing a file, and removes empty folders the run made
+- Free-space check before a move to another drive; too little room blocks the run with the sizes in plain words
+- 363 tests
 
 ### 3.7.0 — 2026-12-13
 - Custom Pattern: "Insert item" menu and "Text…" button put any item or your own text in at the cursor; new items `{base}`, `{counter:3}` (1 to 12 digits), `{model}` and `{seed}` (from the ComfyUI metadata inside the file; a file without it is left alone and the reason shown)

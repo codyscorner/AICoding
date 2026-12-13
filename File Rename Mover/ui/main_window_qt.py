@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import List, Optional, Callable
 
 from config import ConfigManager
-from file_operations import FileRenamer, FileScanner, RenamePlan, RunOutcome, IN_DEST, IN_RUN, NAME_CLASH_NUMBER
+from file_operations import (
+    FileOperationResult, FileRenamer, FileScanner, RenamePlan, RunOutcome, UndoOutcome,
+    IN_DEST, IN_RUN, NAME_CLASH_NUMBER
+)
+from undo_log import UndoLog, FILE_NAME as UNDO_FILE_NAME
+from ui.preview_dialog_qt import PreviewDialog
 from ui.styles_qt import ThemeManager
 from sorting import SortBy, SortOrder
 from rename_patterns import PatternType, DateTimeFormat, PatternFactory, CustomPattern, datetime_label
@@ -151,11 +156,15 @@ class RenameWorker(QThread):
         base_name_folder: bool = False,
         counter_start: int = 1,
         name_clash: str = NAME_CLASH_NUMBER,
+        plan: Optional[RenamePlan] = None,
+        undo_log: Optional[UndoLog] = None,
         parent=None,
     ):
         super().__init__(parent)
         self._counter_start = counter_start
         self._name_clash = name_clash
+        self._plan = plan              # a plan already shown in the Preview: run it as it stands
+        self._undo_log = undo_log
         self._source_folder = source_folder
         self._dest_folder = dest_folder
         self._extension = extension
@@ -184,19 +193,53 @@ class RenameWorker(QThread):
             base_name_folder=self._base_name_folder,
             counter_start=self._counter_start,
             name_clash=self._name_clash,
+            undo_log=self._undo_log,
         )
         try:
-            outcome = file_renamer.move_and_rename(
-                self._source_folder,
-                self._dest_folder,
-                self._extension,
-                self._base_name,
-            )
+            if self._plan is not None:
+                outcome = file_renamer.run_plan(self._plan)
+            else:
+                outcome = file_renamer.move_and_rename(
+                    self._source_folder,
+                    self._dest_folder,
+                    self._extension,
+                    self._base_name,
+                )
         except Exception as e:
             # move_and_rename reports its own errors; this is only a safety net
             self.status_updated.emit(f"Error: {e}")
             outcome = RunOutcome(stopped=str(e))
         self.operation_finished.emit(outcome)
+
+
+class UndoWorker(QThread):
+    """Worker thread that puts the files of the last run back."""
+
+    status_updated = Signal(str)
+    progress_updated = Signal(int, int, str)
+    undo_finished = Signal(object)  # UndoOutcome
+
+    def __init__(self, undo_log: UndoLog, parent=None):
+        super().__init__(parent)
+        self._undo_log = undo_log
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        renamer = FileRenamer(
+            status_callback=lambda msg: self.status_updated.emit(msg),
+            progress_callback=lambda c, t, f: self.progress_updated.emit(c, t, f),
+            cancel_check=lambda: self._cancelled,
+        )
+        try:
+            outcome = renamer.undo(self._undo_log)
+        except Exception as e:
+            self.status_updated.emit(f"Error: {e}")
+            outcome = UndoOutcome()
+            outcome.results.append(FileOperationResult(False, "undo", error_message=str(e)))
+        self.undo_finished.emit(outcome)
 
 
 class MainWindowQt(QMainWindow):
@@ -226,6 +269,10 @@ class MainWindowQt(QMainWindow):
         self.fonts = self.theme.get_all_fonts()
 
         self._worker: Optional[RenameWorker] = None
+        self._undo_worker: Optional[UndoWorker] = None
+        self._preview_dialog: Optional[PreviewDialog] = None
+        # The record of the last run lives next to the settings file (next to the EXE)
+        self.undo_log = UndoLog(Path(config_manager.config_path).parent / UNDO_FILE_NAME)
         self._pending_config: dict = {}
         self._close_when_done = False  # the user asked to close while files were still moving
         self._close_question: Optional[QMessageBox] = None  # "stop and close?" while it is on screen
@@ -593,6 +640,11 @@ class MainWindowQt(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self._cancel_operation)
         button_layout.addWidget(self.cancel_button)
+
+        self.undo_button = QPushButton("Undo last run")
+        self.undo_button.clicked.connect(self._undo_last_run)
+        button_layout.addWidget(self.undo_button)
+        self._refresh_undo_button()
 
         self.settings_button = QPushButton("Settings")
         self.settings_button.clicked.connect(self._open_settings)
@@ -1022,6 +1074,9 @@ class MainWindowQt(QMainWindow):
         self.status_listbox.clear()
         if not plan.items:
             self.add_status(f"Preview: no '{plan.extension}' files found in source folder")
+            QMessageBox.information(
+                self, "No Files", f"No '{plan.extension}' files were found in the source folder."
+            )
             return
 
         for line in self._describe_plan(plan):
@@ -1029,8 +1084,23 @@ class MainWindowQt(QMainWindow):
         self.add_status("Preview only — nothing has been moved.")
         self.status_listbox.scrollToTop()
 
+        # The table: old name, new name, status, with a Move and Rename button
+        # that carries out this very plan
+        dialog = PreviewDialog(plan, self.theme, self)
+        dialog.run_requested.connect(lambda: self._start_run(op, plan))
+        dialog.finished.connect(self._on_preview_closed)
+        self._preview_dialog = dialog
+        dialog.open()
+
         if plan.blocking_reason:
             self._explain_blocked(plan.blocking_reason, plan, preview=True)
+
+    @Slot()
+    def _on_preview_closed(self) -> None:
+        dialog = self._preview_dialog
+        self._preview_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
 
     @staticmethod
     def _describe_plan(plan: RenamePlan) -> List[str]:
@@ -1100,6 +1170,8 @@ class MainWindowQt(QMainWindow):
             if reply == QMessageBox.Yes:
                 self.include_counter_check.setChecked(True)
                 self.add_status("\"Include counter\" switched on. Press Preview or Move and Rename again.")
+                if self._preview_dialog is not None:
+                    self._preview_dialog.reject()   # its table no longer matches the form
             return
 
         QMessageBox.critical(self, title, f"{reason}\n\nNothing has been moved.")
@@ -1109,6 +1181,17 @@ class MainWindowQt(QMainWindow):
         """Handle move and rename operation — starts a background worker thread."""
         op = self._collect_operation()
         if op is None:
+            return
+        self._start_run(op)
+
+    def _start_run(self, op: dict, plan: Optional[RenamePlan] = None) -> None:
+        """
+        Start the worker that moves the files
+
+        With ``plan`` given (from the Preview's own Move and Rename button) the
+        worker carries out that plan as it stands; otherwise it works one out.
+        """
+        if self._worker is not None or self._undo_worker is not None:
             return
         source_folder = op["source_folder"]
         dest_folder = op["dest_folder"]
@@ -1144,6 +1227,7 @@ class MainWindowQt(QMainWindow):
         self.progress_label.setVisible(True)
         self.move_button.setEnabled(False)
         self.preview_button.setEnabled(False)
+        self.undo_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
 
         self._worker = RenameWorker(
@@ -1159,6 +1243,8 @@ class MainWindowQt(QMainWindow):
             base_name_folder=op["base_name_folder"],
             counter_start=op["counter_start"],
             name_clash=op["name_clash"],
+            plan=plan,
+            undo_log=self.undo_log,
         )
         self._worker.status_updated.connect(self.add_status)
         self._worker.progress_updated.connect(self._on_worker_progress)
@@ -1176,10 +1262,16 @@ class MainWindowQt(QMainWindow):
         self.progress_bar.setValue(current)
         self.progress_label.setText(f"Processing: {filename}")
 
+    @property
+    def _busy(self) -> bool:
+        """True while files are being moved, or put back."""
+        return self._worker is not None or self._undo_worker is not None
+
     @Slot()
     def _cancel_operation(self) -> None:
-        if self._worker:
-            self._worker.cancel()
+        running = self._worker or self._undo_worker
+        if running:
+            running.cancel()
             self.cancel_button.setEnabled(False)
             self.add_status("Cancelling operation...")
 
@@ -1198,17 +1290,114 @@ class MainWindowQt(QMainWindow):
         if self._close_question is not None:
             self._close_question.reject()
 
-        self.progress_bar.setVisible(False)
-        self.progress_label.setVisible(False)
-        self.move_button.setEnabled(True)
-        self.preview_button.setEnabled(True)
-        self.cancel_button.setEnabled(False)
+        self._buttons_idle()
 
         for key, value in self._pending_config.items():
             self.config.set(key, value)
         self.config.save()
 
         self._show_outcome(outcome)
+
+        if self._close_when_done:
+            self._close_when_done = False
+            self.close()
+
+    def _buttons_idle(self) -> None:
+        """Nothing is running: every button back to its resting state."""
+        self.progress_bar.setVisible(False)
+        self.progress_label.setVisible(False)
+        self.move_button.setEnabled(True)
+        self.preview_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self._refresh_undo_button()
+
+    # ── undo ─────────────────────────────────────────────────────────────────
+
+    def _refresh_undo_button(self) -> None:
+        """Undo is only offered when there is a run on record."""
+        log = self.undo_log
+        self.undo_button.setEnabled(bool(log))
+        if log:
+            self.undo_button.setToolTip(log.describe())
+        else:
+            self.undo_button.setToolTip("There is no run to undo")
+
+    @Slot()
+    def _undo_last_run(self) -> None:
+        """Put the files of the last run back where they came from, after asking."""
+        if self._worker is not None or self._undo_worker is not None:
+            return
+        log = self.undo_log
+        if not log:
+            self._refresh_undo_button()
+            QMessageBox.information(self, "Undo last run", "There is no run to undo.")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Undo last run",
+            f"{log.describe()}\n\n"
+            "Each file is moved back under its old name. A file whose old name is "
+            "in use again is left where it is and reported.\n\nPut them back?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self.status_listbox.clear()
+        self.add_status("Undoing the last run...")
+        self.progress_bar.setMaximum(0)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.progress_label.setText("")
+        self.progress_label.setVisible(True)
+        self.move_button.setEnabled(False)
+        self.preview_button.setEnabled(False)
+        self.undo_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+
+        self._undo_worker = UndoWorker(log)
+        self._undo_worker.status_updated.connect(self.add_status)
+        self._undo_worker.progress_updated.connect(self._on_worker_progress)
+        self._undo_worker.undo_finished.connect(self._on_undo_finished)
+        self._undo_worker.start()
+
+    @Slot(object)
+    def _on_undo_finished(self, outcome: UndoOutcome) -> None:
+        worker = self._undo_worker
+        if worker is not None:
+            worker.wait()
+        self._undo_worker = None
+        if self._close_question is not None:
+            self._close_question.reject()
+        self._buttons_idle()
+
+        put_back, failed = outcome.put_back, outcome.failed
+        counts = [f"Put back: {put_back}"]
+        if failed:
+            counts.append(f"Not put back: {failed}")
+        if outcome.removed_dirs:
+            counts.append(f"Empty folders removed: {len(outcome.removed_dirs)}")
+        summary = "\n".join(counts)
+
+        if outcome.cancelled:
+            QMessageBox.information(
+                self, "Undo stopped",
+                f"Stopped at your request.\n\n{summary}\n\n"
+                f"{len(outcome.remaining)} file(s) are still in the destination; "
+                "Undo last run will put the rest back.",
+            )
+        elif failed == 0:
+            QMessageBox.information(self, "Undo complete", summary)
+        else:
+            first = outcome.first_error or "see the status list"
+            QMessageBox.warning(
+                self, "Undo completed with errors",
+                f"{summary}\n\nFirst problem:\n{first}\n\n"
+                "The files not put back stay on record, so Undo last run can be tried again "
+                "once the problem is cleared.",
+            )
 
         if self._close_when_done:
             self._close_when_done = False
@@ -1447,14 +1636,14 @@ class MainWindowQt(QMainWindow):
 
         clicked = box.clickedButton()
         said_yes = clicked is not None and box.standardButton(clicked) == QMessageBox.Yes
-        return said_yes and self._worker is not None
+        return said_yes and self._busy
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save all current UI state when the window is closed"""
         # Never close while files are moving: the worker thread would be torn
         # down mid-file. Ask, stop after the current file, then close by itself.
         # A run counts as going until _on_worker_finished has dealt with it.
-        if self._worker is not None:
+        if self._busy:
             if not self._close_when_done and self._close_question is None and self._ask_stop_and_close():
                 self._close_when_done = True
                 self._cancel_operation()
