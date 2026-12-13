@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 470" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d09a9a"/>
+    </marker>
+    <style>
+      .box { fill: #2e1010; stroke: #4a1a1a; stroke-width: 1.2; rx: 8; }
+      .gate { fill: #2a1a08; stroke: #ffb74d; }
+      .thread { fill: #141c2a; stroke: #3a5a8a; }
+      .done { fill: #0f2a1e; stroke: #5fcf9a; }
+      .t { fill: #f4e6e6; font-weight: 600; }
+      .s { fill: #d09a9a; font-size: 11px; }
+      .ln { stroke: #d09a9a; stroke-width: 1.3; fill: none; marker-end: url(#arr); }
+      .lbl { fill: #ffb74d; font-size: 10.5px; }
+      .lane { fill: #7d4a4a; font-size: 11px; letter-spacing: .8px; }
+    </style>
+  </defs>
+  <rect width="1100" height="470" fill="#140505"/>
+
+  <text x="20" y="22" class="lane">GUI THREAD</text>
+  <line x1="20" y1="248" x2="1080" y2="248" stroke="#4a1a1a" stroke-dasharray="5 5"/>
+  <text x="20" y="268" class="lane">RunWorker (QThread)  —  one per run, signals back to the panel</text>
+
+  <!-- GUI row 1 -->
+  <rect x="20" y="40" width="170" height="60" class="box"/>
+  <text x="105" y="63" text-anchor="middle" class="t">Create / Space</text>
+  <text x="105" y="80" text-anchor="middle" class="s">RunPanel._on_run</text>
+  <text x="105" y="93" text-anchor="middle" class="s">unresolved {{tags}}? → refuse</text>
+
+  <rect x="215" y="40" width="190" height="60" class="box"/>
+  <text x="310" y="63" text-anchor="middle" class="t">per source: _queue_one</text>
+  <text x="310" y="80" text-anchor="middle" class="s">render {{tags}} → RunRequest</text>
+  <text x="310" y="93" text-anchor="middle" class="s">then scenes.advance() if stepping</text>
+
+  <rect x="430" y="40" width="150" height="60" class="box gate"/>
+  <text x="505" y="63" text-anchor="middle" class="t">duplicate guard</text>
+  <text x="505" y="80" text-anchor="middle" class="s">req.fingerprint() vs</text>
+  <text x="505" y="93" text-anchor="middle" class="s">running + queued → ask</text>
+
+  <rect x="605" y="40" width="150" height="60" class="box gate"/>
+  <text x="680" y="63" text-anchor="middle" class="t">MainWindow._start</text>
+  <text x="680" y="80" text-anchor="middle" class="s">server URL? output dir?</text>
+  <text x="680" y="93" text-anchor="middle" class="s">pod over spend limit? → block</text>
+
+  <rect x="780" y="40" width="150" height="60" class="box gate"/>
+  <text x="855" y="63" text-anchor="middle" class="t">RunPod only: model gate</text>
+  <text x="855" y="80" text-anchor="middle" class="s">batch held in _model_queue</text>
+  <text x="855" y="93" text-anchor="middle" class="s">ModelCheckWorker · plan_sync</text>
+
+  <rect x="955" y="40" width="125" height="60" class="box"/>
+  <text x="1017" y="63" text-anchor="middle" class="t">TransferWorker</text>
+  <text x="1017" y="80" text-anchor="middle" class="s">upload / download</text>
+  <text x="1017" y="93" text-anchor="middle" class="s">sizes verified</text>
+
+  <!-- GUI row 2 -->
+  <rect x="605" y="140" width="150" height="60" class="box"/>
+  <text x="680" y="163" text-anchor="middle" class="t">_start_checked</text>
+  <text x="680" y="180" text-anchor="middle" class="s">worker running? → _queue[]</text>
+  <text x="680" y="193" text-anchor="middle" class="s">else _launch(req)</text>
+
+  <rect x="780" y="140" width="150" height="60" class="box"/>
+  <text x="855" y="163" text-anchor="middle" class="t">QueueDialog · badges</text>
+  <text x="855" y="180" text-anchor="middle" class="s">reorder · drop · clear</text>
+  <text x="855" y="193" text-anchor="middle" class="s">▶ RUNNING / #n on thumbnails</text>
+
+  <rect x="20" y="140" width="250" height="60" class="box done"/>
+  <text x="145" y="163" text-anchor="middle" class="t">_on_done → panel.on_done, Library.refresh</text>
+  <text x="145" y="180" text-anchor="middle" class="s">history: add_results(files, sources, seeds, timing)</text>
+  <text x="145" y="193" text-anchor="middle" class="s">source drops out of the picker (processed.py)</text>
+
+  <rect x="295" y="140" width="285" height="60" class="box done"/>
+  <text x="437" y="163" text-anchor="middle" class="t">_on_worker_finished</text>
+  <text x="437" y="180" text-anchor="middle" class="s">next _queue item unless pod over limit · pod.run_finished()</text>
+  <text x="437" y="193" text-anchor="middle" class="s">queue empty: alert sound if ≥2 runs · start idle-stop timer</text>
+
+  <!-- worker row -->
+  <rect x="20" y="290" width="150" height="70" class="box thread"/>
+  <text x="95" y="313" text-anchor="middle" class="t">load + analyze</text>
+  <text x="95" y="330" text-anchor="middle" class="s">apply prompts, LoRAs,</text>
+  <text x="95" y="343" text-anchor="middle" class="s">seed, length, steps, MP, turbo</text>
+
+  <rect x="195" y="290" width="150" height="70" class="box thread"/>
+  <text x="270" y="313" text-anchor="middle" class="t">feed source</text>
+  <text x="270" y="330" text-anchor="middle" class="s">upload → input/VideoCreator/</text>
+  <text x="270" y="343" text-anchor="middle" class="s">or stage folder for list loaders</text>
+
+  <rect x="370" y="290" width="150" height="70" class="box thread"/>
+  <text x="445" y="313" text-anchor="middle" class="t">set_output_prefix</text>
+  <text x="445" y="330" text-anchor="middle" class="s">VideoCreator/&lt;run_id&gt;/&lt;stem&gt;</text>
+  <text x="445" y="343" text-anchor="middle" class="s">plan.emit(steps, phases)</text>
+
+  <rect x="545" y="290" width="150" height="70" class="box thread"/>
+  <text x="620" y="313" text-anchor="middle" class="t">POST /prompt</text>
+  <text x="620" y="330" text-anchor="middle" class="s">prompt_id</text>
+  <text x="620" y="343" text-anchor="middle" class="s">cancel → /interrupt</text>
+
+  <rect x="720" y="290" width="150" height="70" class="box thread"/>
+  <text x="795" y="313" text-anchor="middle" class="t">wait: websocket</text>
+  <text x="795" y="330" text-anchor="middle" class="s">progress → step.emit</text>
+  <text x="795" y="343" text-anchor="middle" class="s">executing(node=None) = done</text>
+
+  <rect x="895" y="290" width="185" height="70" class="box thread"/>
+  <text x="987" y="311" text-anchor="middle" class="t">GET /history → /view</text>
+  <text x="987" y="327" text-anchor="middle" class="s">&lt;Output&gt;/&lt;workflow path&gt;/</text>
+  <text x="987" y="340" text-anchor="middle" class="s">&lt;stem&gt;_&lt;label&gt;_&lt;stamp&gt;.mp4</text>
+  <text x="987" y="353" text-anchor="middle" class="s">opt-in: OutputCleaner deletes the pod copy</text>
+
+  <rect x="20" y="385" width="1060" height="60" class="box"/>
+  <text x="550" y="407" text-anchor="middle" class="t">signals: log(str) · plan(total_steps, post_phases) · step(value, max) · phase(label) · finished_ok(paths, timing) · failed(message)</text>
+  <text x="550" y="427" text-anchor="middle" class="s">timing = run_timing(run_seconds, render_seconds, StepTimer.result()) + the real seed · every line also appended to video_creator_run.log (last 50 runs kept)</text>
+
+  <!-- arrows -->
+  <path d="M190 70 L215 70" class="ln"/>
+  <path d="M405 70 L430 70" class="ln"/>
+  <path d="M580 70 L605 70" class="ln"/>
+  <path d="M755 70 L780 70" class="ln"/>
+  <path d="M930 70 L955 70" class="ln"/>
+  <path d="M680 100 L680 140" class="ln"/>
+  <text x="686" y="124" class="lbl">local mode, or models OK</text>
+  <path d="M1017 100 L1017 125 L760 125 L760 150" class="ln"/>
+  <path d="M755 170 L780 170" class="ln"/>
+  <path d="M640 200 L640 240 L95 240 L95 290" class="ln"/>
+  <text x="300" y="235" class="lbl">_launch: RunWorker(cfg, req).start()</text>
+  <path d="M170 325 L195 325" class="ln"/>
+  <path d="M345 325 L370 325" class="ln"/>
+  <path d="M520 325 L545 325" class="ln"/>
+  <path d="M695 325 L720 325" class="ln"/>
+  <path d="M870 325 L895 325" class="ln"/>
+  <path d="M987 290 L987 225 L437 225 L437 200" class="ln"/>
+  <text x="600" y="220" class="lbl">finished_ok / failed</text>
+  <path d="M295 170 L270 170" class="ln"/>
+</svg>

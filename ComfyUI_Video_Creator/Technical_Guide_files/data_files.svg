@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 440" font-family="Cascadia Code, Consolas, monospace" font-size="12">
+  <defs>
+    <style>
+      .box { fill: #2e1010; stroke: #4a1a1a; stroke-width: 1.2; rx: 8; }
+      .h { fill: #ffd9d9; font-family: 'Segoe UI', system-ui, sans-serif; font-weight: 600; font-size: 13.5px; }
+      .f { fill: #f4e6e6; }
+      .c { fill: #d09a9a; font-family: 'Segoe UI', system-ui, sans-serif; font-size: 11px; }
+      .dim { fill: #7d4a4a; }
+      .k { fill: #ffb74d; }
+    </style>
+  </defs>
+  <rect width="1100" height="440" fill="#140505"/>
+
+  <!-- next to the EXE -->
+  <rect x="20" y="20" width="350" height="400" class="box"/>
+  <text x="36" y="44" class="h">Next to the EXE (portable, never %APPDATA%)</text>
+  <text x="36" y="72" class="f">ComfyUI_Video_Creator.exe</text>
+  <text x="36" y="90" class="f">_internal\</text><text x="130" y="90" class="c">PyInstaller one-folder runtime</text>
+  <text x="36" y="108" class="f">ffmpeg.exe</text><text x="130" y="108" class="c">copied on first deploy</text>
+  <text x="36" y="126" class="f">app_icon.ico</text>
+  <text x="36" y="152" class="k">video_creator_config.json</text>
+  <text x="36" y="167" class="c">every setting; written by Settings; safe to copy</text>
+  <text x="36" y="190" class="k">api_keys.json</text>
+  <text x="36" y="205" class="c">{"runpod_api_key": "…"} — gitignored, never in the config</text>
+  <text x="36" y="228" class="k">scenes.json</text>
+  <text x="36" y="243" class="c">SceneLibrary: order, auto_advance, tags → snippets</text>
+  <text x="36" y="266" class="k">runpod_session.json</text>
+  <text x="36" y="281" class="c">the pod this app started (crash cleanup next launch)</text>
+  <text x="36" y="304" class="f">video_creator_run.log</text>
+  <text x="36" y="319" class="c">every RunWorker line, trimmed to the last 50 runs</text>
+  <text x="36" y="342" class="f">runpod_pod.log</text>
+  <text x="36" y="357" class="c">pod chain + poll lines, last 2000 kept</text>
+  <text x="36" y="380" class="f">temp\staging\VideoCreator\&lt;run_id&gt;\</text>
+  <text x="36" y="395" class="c">image staged for folder-loader workflows (local mode)</text>
+  <text x="36" y="413" class="dim">extend_hidden.json  (v2.21 and older, ignored)</text>
+
+  <!-- workflows folder -->
+  <rect x="390" y="20" width="340" height="180" class="box"/>
+  <text x="406" y="44" class="h">Workflows folder (workflow_dir, recursive)</text>
+  <text x="406" y="72" class="f">Series 1\</text>
+  <text x="426" y="90" class="f">MiniMax_Fighting.json</text><text x="600" y="90" class="c">API export only</text>
+  <text x="426" y="110" class="k">MiniMax_Fighting.prompt_history.json</text>
+  <text x="426" y="125" class="c">entries: prompts, settings, results, sources,</text>
+  <text x="426" y="138" class="c">seeds, timing — one entry per prompt + settings</text>
+  <text x="426" y="158" class="k">MiniMax_Fighting.prompt_favorites.json</text>
+  <text x="426" y="173" class="c">starred copies; survive history deletes</text>
+  <text x="406" y="192" class="c">sidecars are never listed as workflows (SIDECAR_SUFFIXES)</text>
+
+  <!-- output -->
+  <rect x="390" y="220" width="340" height="200" class="box"/>
+  <text x="406" y="244" class="h">Output folder (output_dir) = Library root</text>
+  <text x="406" y="272" class="f">Series 1\MiniMax_Fighting\</text>
+  <text x="406" y="287" class="c">one folder per workflow path (output_per_workflow)</text>
+  <text x="426" y="307" class="f">Kiss_73025_Fighting_20261213_130244.mp4</text>
+  <text x="426" y="322" class="c">&lt;stem&gt;_&lt;label&gt;_&lt;YYYYMMDD_HHMMSS&gt;[_n].ext</text>
+  <text x="426" y="342" class="f">thumbnails\&lt;stem&gt;.jpg</text>
+  <text x="426" y="357" class="c">video thumbnails, same layout as the Chain Automator</text>
+  <text x="406" y="380" class="f">T2V_&lt;workflow&gt;_&lt;stamp&gt;.mp4</text>
+  <text x="406" y="395" class="c">text-to-video clip with no Output name typed</text>
+  <text x="406" y="411" class="c">per-workflow off → loose in the root (🗂 Sort tidies later)</text>
+
+  <!-- images + pod -->
+  <rect x="750" y="20" width="330" height="180" class="box"/>
+  <text x="766" y="44" class="h">Images folder (image_dir)</text>
+  <text x="766" y="72" class="f">Living Room\Kissing_73025_808p.png</text>
+  <text x="766" y="92" class="f">Living Room\thumbnails\&lt;stem&gt;_&lt;crc&gt;.jpg</text>
+  <text x="766" y="107" class="c">image thumb cache; any "thumbnails" folder is skipped</text>
+  <text x="766" y="135" class="c">A source is hidden on the grid once the selected</text>
+  <text x="766" y="150" class="c">workflow's history names a result from it AND that</text>
+  <text x="766" y="165" class="c">file is still in the workflow's Library folder</text>
+  <text x="766" y="180" class="c">(processed.py, case-insensitive, mtime-cached).</text>
+
+  <rect x="750" y="220" width="330" height="200" class="box"/>
+  <text x="766" y="244" class="h">RunPod volume via S3 (bucket prefixes)</text>
+  <text x="766" y="272" class="f">…/ComfyUI/models/&lt;folder&gt;/…</text>
+  <text x="766" y="287" class="c">s3_models_prefix · model_sync compares + copies</text>
+  <text x="766" y="310" class="f">…/ComfyUI/output/VideoCreator/&lt;run_id&gt;/</text>
+  <text x="766" y="325" class="c">s3_output_prefix · per-run results;</text>
+  <text x="766" y="338" class="c">OutputCleaner deletes after a verified download</text>
+  <text x="766" y="361" class="f">…/ComfyUI/input/VideoCreator/</text>
+  <text x="766" y="376" class="c">s3_input_prefix · uploaded sources</text>
+  <text x="766" y="395" class="c">🧹 Clean up pod folders empties both VideoCreator/</text>
+  <text x="766" y="410" class="c">folders. Other apps' folders are never touched.</text>
+</svg>
