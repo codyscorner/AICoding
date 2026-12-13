@@ -8,6 +8,8 @@ from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
 from typing import TYPE_CHECKING
 
+from rename_patterns import CustomPattern
+
 if TYPE_CHECKING:
     from ui.main_window_qt import MainWindowQt
 
@@ -108,6 +110,19 @@ class SaveTemplateDialogQt(QDialog):
 
         # Get current settings and save template
         settings = self.app._get_current_settings()
+
+        # A template is only saved with a Custom Pattern that can actually run
+        if settings.get("pattern_type") == "custom":
+            problems = CustomPattern.check(settings.get("custom_pattern", ""))
+            if problems:
+                QMessageBox.warning(
+                    self,
+                    "Custom Pattern",
+                    "The Custom Pattern cannot be used yet:\n\n" + "\n\n".join(problems)
+                    + "\n\nThe template has not been saved.",
+                )
+                return
+
         if self.app.template_manager.save_template(name, settings):
             self.app._refresh_template_list()
             # Set the combo to the new template

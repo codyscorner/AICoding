@@ -1,6 +1,7 @@
 """File sorting strategies for File Rename Mover application"""
 
 import os
+import re
 from pathlib import Path
 from typing import List, Callable
 from enum import Enum
@@ -19,6 +20,23 @@ class SortBy(Enum):
     DATE_MODIFIED = "date_modified"
     DATE_CREATED = "date_created"
     SIZE = "size"
+
+
+_DIGITS = re.compile(r'(\d+)')
+
+
+def natural_key(filename: str) -> tuple:
+    """
+    Sort key that reads the numbers inside a name as numbers.
+
+    ``cami2`` sorts before ``cami10`` (plain text order puts ``cami10`` first).
+    Text and numbers alternate in the key, always starting with text, so two
+    names can be compared whatever they hold. The name itself is the second part
+    of the key so that names equal in this order (``a`` and ``A``) still come
+    out the same way every time.
+    """
+    parts = _DIGITS.split(filename.lower())
+    return tuple(int(p) if i % 2 else p for i, p in enumerate(parts)), filename
 
 
 class FileSorter:
@@ -70,21 +88,20 @@ class FileSorter:
         Returns:
             Key function for sorting
         """
-        if sort_by == SortBy.NAME:
-            return lambda filename: filename.lower()
-
-        elif sort_by == SortBy.DATE_MODIFIED:
-            return lambda filename: FileSorter._get_file_mtime(folder_path, filename)
+        # Files with the same date or size are ordered by their name, naturally,
+        # so a run gives the same order every time.
+        if sort_by == SortBy.DATE_MODIFIED:
+            return lambda filename: (FileSorter._get_file_mtime(folder_path, filename), natural_key(filename))
 
         elif sort_by == SortBy.DATE_CREATED:
-            return lambda filename: FileSorter._get_file_ctime(folder_path, filename)
+            return lambda filename: (FileSorter._get_file_ctime(folder_path, filename), natural_key(filename))
 
         elif sort_by == SortBy.SIZE:
-            return lambda filename: FileSorter._get_file_size(folder_path, filename)
+            return lambda filename: (FileSorter._get_file_size(folder_path, filename), natural_key(filename))
 
         else:
-            # Default to name
-            return lambda filename: filename.lower()
+            # Name (also the default)
+            return natural_key
 
     @staticmethod
     def _get_file_mtime(folder_path: str, filename: str) -> float:

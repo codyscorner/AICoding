@@ -5,8 +5,111 @@ All notable changes to File Rename Mover will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [3.6.0] - 2026-12-13
+
+### Added
+- **`{alt_text"..."}` in Custom Patterns.** Inserts the quoted text exactly as typed, e.g.
+  `{alt_text"Christmas"},{year},{month},{alt_text"MMH3"}` -> `Christmas_2026_01_MMH3_000001.png`.
+  The quoted text is never scanned for placeholders or commas, and is cleaned for file-name use:
+  `/ \ : * ? " < > |` and control characters are removed (so it can never add a folder level or make
+  an invalid name), as are leading/trailing dots and spaces. Listed in the hint under the
+  Custom Pattern box (main window and Edit Template dialog).
+- **Commas separate items in Custom Patterns.** A comma between items becomes an underscore and
+  spaces around it are dropped (`{year}, {month}` -> `2026_01`).
+- **A Custom Pattern always carries the counter.** If the pattern does not place `{counter}`
+  itself, the counter is added to the end of the name, so no two files can be given the same name.
+- **Item names are not case sensitive.** `{Year}`, `{YEAR}` and `{year}` are the same item: the
+  name inside the braces is lower-cased while the pattern is read.
+- **The Custom Pattern is checked while you type.** The hint line under the box is replaced by a
+  plain description of what to fix: an unknown item, alt text without straight double quotes, a
+  stray brace, a character a file name cannot contain, an empty box, a name Windows reserves.
+  Preview, Move and Rename, Save Template and Edit Template refuse a pattern that cannot be used.
+  What was typed is never altered (only alt text is cleaned up). The tooltip on the box lists
+  every item with an example.
+- **One plan for Preview and for the run** (`FileRenamer.build_plan()`). Every new name is decided
+  for the whole batch before the first file moves. Preview lists that plan and Move and Rename
+  carries out the same one, so the two cannot disagree. Preview also shows where the numbering
+  continues, how many files are left alone, and marks every file that has a problem.
+- **Automated tests** in `tests/` (run `python -m pytest`): 271 tests for the patterns, the plan,
+  moving files, the window and the saved files. They work in a temporary folder and need no display.
+
+- **A damaged settings or templates file is no longer silently replaced.** It is kept next to the
+  original as `<name>.damaged_<date>_<time>` and a message at start-up says so. A templates file
+  with some invalid entries loads the valid ones and keeps a copy of the file. Both files are now
+  saved so that a failed save cannot leave half a file.
+
+- **A copy to another drive keeps the original's "date created"** (Windows). The copy is a new file
+  that Windows stamps with the time of the copy; the original's date is now put back before the
+  file gets its final name. The modified date was always kept. If a destination refuses it, a
+  single note in the status list says so and the file is still moved.
+
+### Changed
+- **Built as a one-folder app** (`FileRenameMover.exe` plus `_internal`) instead of a single-file EXE,
+  so it starts faster. Settings and templates still sit next to the EXE.
+- **Sorting by name is natural.** `cami2` comes before `cami10`. Files with the same date or size
+  are ordered by name, so the order is the same every time.
+- **Prefix always keeps the original name** (the leftover "keep original name" option is gone), and
+  its Example line now shows the real result, e.g. `Vacation_IMG_4021.jpg`.
+- **DateTime drop-down labels say what comes out**: `YYYY-MM-DD` and `YYYY-MM-DD_HH-MM-SS` are
+  written with dashes, as before. Settings and templates saved with the old names
+  (`YYYY_MM_DD`) still select the right format.
+- **The Base Name box is only required where it is used.** A Custom Pattern that does not use the
+  Base Name can leave it empty (it is still required with "Folder named after Base Name").
+  Numbering, DateTime and Prefix still need it.
+- **The "Default" folders in Settings are only changed in Settings.** Browsing, dropping a folder
+  and closing the window now remember the folders as "last used" instead. The form starts with the
+  default folder if one is set, otherwise with the last-used one.
+- **Numbering continues for every pattern**, not only `Base_000001`. The app recognises the names
+  its current pattern makes and continues after the highest number already in the destination.
+  A number that is already taken is skipped instead of failing.
+- **Same folder as source and destination: files that already fit the pattern are left alone.**
+  Running again names only the new arrivals and continues the numbers. Nothing is renumbered and
+  gaps are not closed.
+- **Moving within one drive is a true rename**: instant, keeps the file's "date created", and
+  works on read-only files. **Moving to another drive** writes the copy as `~frm_<id>.partial`,
+  checks it (size, plus MD5 when hash verification is on), gives it its real name and only then
+  deletes the original. A `.partial` file left by an interrupted run is reported in the status list.
+- **Every run ends with a message** that says how many files were moved, left alone and not
+  moved, with the first problem spelled out.
+- **Closing the window during a run** asks "Stop after the current file and close?", finishes the
+  file in hand and then closes by itself.
+- **A pattern that would give several files one name** (DateTime with "Include counter" off)
+  stops before anything moves and offers to switch the counter on.
+- **A file whose date cannot be read** gets today's date, noted in the status list, and the batch
+  carries on.
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: the six folder Browse buttons (main window, Settings, Edit Template).
+
+### Fixed
+- **A Custom Pattern could hide or misplace files.** A colon wrote each file into a hidden NTFS
+  alternate data stream, a slash added a folder level, an empty box produced `.png`, and a
+  mistyped item was used as literal text. All of these are now refused before anything moves.
+- **Only the first file was processed when a pattern gave several files the same name**; the rest
+  failed with "already exists".
+- **A second run into the same destination moved nothing** with Custom and DateTime patterns,
+  because the scan only knew `Base_NNNNNN` names. A date in a name could also be read as a file
+  number (`Base_20260115` made the next file `Base_20260116`), and one failed file made every
+  later file in the run fail as well.
+- **A run in which every file failed ended without a message**, and the Success message counted
+  files that were only skipped as moved.
+- **Closing the window during a run crashed the app** and could leave a file in both folders. A
+  copy to another drive that was cut short could stay under its final name, full size but
+  incomplete.
+- **One file with an unreadable date** (for example before 1970) stopped the whole batch, and the
+  pop-up said "No files were found to process".
+- **A read-only file** was copied but its original could not be removed, leaving it in both folders.
+- **Old settings files with local folder paths were tracked in the repository** (`config.json`,
+  `main_config.json`, `main_templates.json`). They are no longer tracked and are ignored; the README
+  sample layout uses a neutral base name.
+- **A sub-folder whose name ends in the extension** was treated as a file.
+- **Manage Templates re-applied a template over unsaved edits.** Editing, renaming, duplicating or
+  deleting a template refreshed the list in a way that counted as choosing a template again, and
+  the form was overwritten. The list now refreshes without touching the form.
+- **The form needed a scroll bar at the default 1000×870 window** in DateTime mode (4 px too tall).
+  The status list now asks for no more than its minimum height, so every pattern mode fits.
+- **Drop-down boxes showed a small solid rectangle** instead of an arrow (the old CSS-border
+  triangle does not render on a combo box). A real antialiased arrow image is drawn the first time it is needed and kept in the app's own
+  folder (`combo_arrow_<colour>.png`) instead of being rewritten to the Windows temp folder each
+  time a dialog opened.
 
 ## [3.5.1] - 2026-09-05
 

@@ -1,9 +1,14 @@
 """Rename pattern strategies for File Rename Mover application"""
 
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional, Pattern, Tuple
 from enum import Enum
+import html
 import os
+import re
+
+from file_dates import read_file_datetime
+from filename_rules import INVALID_FILENAME_CHARS, invalid_filename_reason
 
 
 class PatternType(Enum):
@@ -23,9 +28,92 @@ class DateTimeFormat(Enum):
     MMDDYYYY = "%m%d%Y"
     DDMMYYYY = "%d%m%Y"
 
+    @property
+    def label(self) -> str:
+        """
+        The text the drop-down shows. It is the name as it comes out: the
+        formats that write dashes are shown with dashes (``YYYY-MM-DD``).
+        """
+        return self.name.replace('YYYY_MM_DD_HH_MM_SS', 'YYYY-MM-DD_HH-MM-SS').replace('YYYY_MM_DD', 'YYYY-MM-DD')
+
+    @classmethod
+    def from_label(cls, text: str) -> 'DateTimeFormat':
+        """
+        Find a format from its label. The names older versions saved in the
+        settings and in templates (``YYYY_MM_DD``) are understood too.
+
+        Raises:
+            KeyError: If the text is neither a label nor a name
+        """
+        text = (text or '').strip()
+        for fmt in cls:
+            if text in (fmt.label, fmt.name):
+                return fmt
+        raise KeyError(text)
+
+
+def datetime_label(text: str) -> str:
+    """The drop-down label for a saved format name (old or new spelling); unknown text is returned as it is"""
+    try:
+        return DateTimeFormat.from_label(text).label
+    except KeyError:
+        return text
+
+
+def _counter_regex(padding: int, first: bool = True) -> str:
+    """
+    Regex for the counter as it is written in a name: exactly ``padding`` digits.
+
+    Exactly, not "at least": ``Base_20260115.png`` carries a date, it is not file
+    number 20,260,115. The first counter in a name is captured as group ``n``;
+    any further one must repeat the same digits.
+    """
+    return rf"(?P<n>\d{{{padding}}})" if first else r"(?P=n)"
+
+
+def _name_regex(body: str, extension: str) -> Pattern[str]:
+    """Anchor ``body`` + extension into a case-insensitive whole-name regex."""
+    return re.compile(rf"^{body}{re.escape(extension)}$", re.IGNORECASE)
+
+
+_STRFTIME_REGEX = {
+    '%Y': r'\d{4}', '%m': r'\d{2}', '%d': r'\d{2}',
+    '%H': r'\d{2}', '%M': r'\d{2}', '%S': r'\d{2}',
+}
+
+
+def _strftime_regex(fmt: str) -> str:
+    """Regex matching any date written with the strftime format ``fmt``."""
+    out = []
+    i = 0
+    while i < len(fmt):
+        code = fmt[i:i + 2]
+        if code in _STRFTIME_REGEX:
+            out.append(_STRFTIME_REGEX[code])
+            i += 2
+        else:
+            out.append(re.escape(fmt[i]))
+            i += 1
+    return ''.join(out)
+
 
 class RenamePattern:
     """Base class for rename patterns"""
+
+    @property
+    def has_counter(self) -> bool:
+        """True when the counter is part of every name this pattern makes."""
+        return True
+
+    @property
+    def uses_file_date(self) -> bool:
+        """True when the names depend on each file's own date."""
+        return False
+
+    @property
+    def uses_base_name(self) -> bool:
+        """True when the names are built from the Base Name field."""
+        return True
 
     def generate_filename(
         self,
@@ -45,6 +133,24 @@ class RenamePattern:
 
         Returns:
             Generated filename
+        """
+        raise NotImplementedError
+
+    def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
+        """
+        Regular expression matching every name this pattern can produce
+
+        It is how the app recognises its own work: the highest number already
+        used in a destination is read from the names that match (group ``n``),
+        and a file that already matches is not renamed again when source and
+        destination are the same folder.
+
+        Args:
+            base_name: Base name the names are built from
+            extension: File extension (with leading dot)
+
+        Returns:
+            Compiled, case-insensitive regex for the whole file name
         """
         raise NotImplementedError
 
@@ -72,6 +178,10 @@ class NumberingPattern(RenamePattern):
         counter_str = str(counter).zfill(self.padding)
         return f"{base_name}_{counter_str}{extension}"
 
+    def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
+        """Match basename_000001.ext"""
+        return _name_regex(f"{re.escape(base_name)}_{_counter_regex(self.padding)}", extension)
+
 
 class DateTimePattern(RenamePattern):
     """DateTime pattern: basename_YYYYMMDD_000001.ext"""
@@ -97,6 +207,14 @@ class DateTimePattern(RenamePattern):
         self.use_file_date = use_file_date
         self.padding = padding
 
+    @property
+    def has_counter(self) -> bool:
+        return self.include_counter
+
+    @property
+    def uses_file_date(self) -> bool:
+        return self.use_file_date
+
     def generate_filename(
         self,
         base_name: str,
@@ -105,10 +223,9 @@ class DateTimePattern(RenamePattern):
         file_path: Optional[str] = None
     ) -> str:
         """Generate filename with datetime"""
-        # Get datetime
-        if self.use_file_date and file_path and os.path.exists(file_path):
-            timestamp = os.path.getmtime(file_path)
-            dt = datetime.fromtimestamp(timestamp)
+        # Get datetime (today's date when the file's own date cannot be read)
+        if self.use_file_date:
+            dt, _readable = read_file_datetime(file_path)
         else:
             dt = datetime.now()
 
@@ -122,20 +239,29 @@ class DateTimePattern(RenamePattern):
         else:
             return f"{base_name}_{dt_str}{extension}"
 
+    def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
+        """Match basename_<date>[_000001].ext for any date in this format"""
+        body = f"{re.escape(base_name)}_{_strftime_regex(self.datetime_format.value)}"
+        if self.include_counter:
+            body += f"_{_counter_regex(self.padding)}"
+        return _name_regex(body, extension)
+
 
 class PrefixPattern(RenamePattern):
-    """Prefix pattern: prefix_originalname.ext"""
+    """Prefix pattern: prefix_originalname.ext (the file keeps its own name)"""
 
-    def __init__(self, prefix: str, keep_original_name: bool = True):
+    def __init__(self, prefix: str):
         """
         Initialize prefix pattern
 
         Args:
-            prefix: Prefix to add to filename
-            keep_original_name: Whether to keep original filename
+            prefix: Prefix to add in front of each file's own name
         """
         self.prefix = prefix
-        self.keep_original_name = keep_original_name
+
+    @property
+    def has_counter(self) -> bool:
+        return False
 
     def generate_filename(
         self,
@@ -145,26 +271,74 @@ class PrefixPattern(RenamePattern):
         file_path: Optional[str] = None
     ) -> str:
         """Generate filename with prefix"""
-        if self.keep_original_name and file_path:
-            original_name = os.path.splitext(os.path.basename(file_path))[0]
-            return f"{self.prefix}_{original_name}{extension}"
-        else:
-            counter_str = str(counter).zfill(6)
-            return f"{self.prefix}_{base_name}_{counter_str}{extension}"
+        original_name = os.path.splitext(os.path.basename(file_path))[0] if file_path else base_name
+        return f"{self.prefix}_{original_name}{extension}"
+
+    def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
+        """Match prefix_<anything>.ext (a file that already carries the prefix)"""
+        return _name_regex(f"{re.escape(self.prefix)}_.+", extension)
 
 
 class CustomPattern(RenamePattern):
-    """Custom pattern with placeholders"""
+    """Custom pattern built from items such as {year} and {alt_text"..."}"""
 
-    PLACEHOLDERS = {
-        '{counter}': 'counter',
-        '{date}': 'date',
-        '{time}': 'time',
-        '{datetime}': 'datetime',
-        '{year}': 'year',
-        '{month}': 'month',
-        '{day}': 'day',
-        '{original}': 'original'
+    # Items a pattern can use. Their names are not case sensitive: the name
+    # inside the braces is lower-cased while the pattern is read, so {Year},
+    # {YEAR} and {year} are the same item.
+    ITEM_NAMES = ('counter', 'date', 'time', 'datetime', 'year', 'month', 'day', 'original')
+
+    # Items whose value comes from the file's own date
+    DATE_ITEMS = frozenset(('date', 'time', 'datetime', 'year', 'month', 'day'))
+
+    # {alt_text"Christmas"} -> the text between the quotes, kept exactly as typed.
+    # Anything else in braces is looked up as an item name.
+    TOKEN_RE = re.compile(r'\{\s*alt_text\s*"([^"]*)"\s*\}|\{([^{}]*)\}', re.IGNORECASE)
+
+    # Same set FileValidator rejects: these are illegal in Windows file names, and
+    # / and \\ would also start a new folder level in the destination path.
+    INVALID_FILENAME_CHARS = INVALID_FILENAME_CHARS
+
+    # Shown under every Custom Pattern box
+    HINT = (
+        'Items: {counter}, {date}, {time}, {datetime}, {year}, {month}, {day}, {original}, '
+        '{alt_text"your text"}.  Comma = underscore.  A counter is always added.'
+    )
+
+    # Tooltip of every Custom Pattern box (rich text: a table keeps the two columns lined up)
+    _HELP_ITEMS = (
+        ('{counter}', '000001, 000002, ...'),
+        ('{date}', '20261213'),
+        ('{time}', '143005'),
+        ('{datetime}', '20261213_143005'),
+        ('{year}  {month}  {day}', '2026  12  13'),
+        ('{original}', 'the name the file has now'),
+        ('{alt_text"your text"}', 'your own text, exactly as typed'),
+    )
+    HELP = (
+        '<p><nobr>Build the new name from items and your own text.</nobr></p>'
+        '<table cellspacing="0" cellpadding="1" style="margin-top:6px;">'
+        + ''.join(
+            f'<tr><td><nobr>{html.escape(item)}</nobr></td><td>&nbsp;&nbsp;&nbsp;&nbsp;</td>'
+            f'<td><nobr>{html.escape(meaning)}</nobr></td></tr>'
+            for item, meaning in _HELP_ITEMS
+        )
+        + '</table>'
+        '<p><nobr>Dates and times are the file\'s modified date.</nobr><br>'
+        '<nobr>A comma between items becomes an underscore.</nobr><br>'
+        '<nobr>Capital letters in item names do not matter: {Year} is {year}.</nobr></p>'
+        '<p><nobr>A counter is always added, so no two files can get the same name.</nobr><br>'
+        '<nobr>It goes at the end of the name unless you place {counter} yourself.</nobr></p>'
+    )
+
+    # How each item looks inside a finished name (see name_regex)
+    _ITEM_REGEX = {
+        'date': r'\d{8}',
+        'time': r'\d{6}',
+        'datetime': r'\d{8}_\d{6}',
+        'year': r'\d{4}',
+        'month': r'\d{2}',
+        'day': r'\d{2}',
+        'original': r'.+?',
     }
 
     def __init__(self, pattern_string: str, padding: int = 6):
@@ -177,11 +351,167 @@ class CustomPattern(RenamePattern):
 
         Example patterns:
             - "{year}-{month}-{day}_{counter}" -> "2025-11-27_000001"
-            - "{date}_{original}" -> "20251127_photo"
+            - "{date}_{original}" -> "20251127_photo_000001"
             - "IMG_{counter}_{datetime}" -> "IMG_000001_20251127_143022"
+            - '{alt_text"Christmas"},{year},{month},{alt_text"MMH3"}'
+                  -> "Christmas_2026_01_MMH3_000001"
+
+        A comma between items is turned into an underscore (spaces around the
+        comma are dropped). {alt_text"..."} inserts the quoted text exactly as
+        typed; its text is never scanned for placeholders or commas.
+
+        Item names are not case sensitive ({Year} = {year}).
+
+        A Custom Pattern always carries the counter, so two files can never be
+        given the same name: when the pattern does not place {counter} itself,
+        the counter is added to the end of the name.
         """
         self.pattern_string = pattern_string
         self.padding = padding
+        self._tokens = self.parse(pattern_string)
+
+    @classmethod
+    def sanitize_alt_text(cls, text: str) -> str:
+        """
+        Make alt text safe to use inside a file name.
+
+        Removes characters that are illegal in file names or that would add a
+        directory level (/ \\ : * ? " < > |), control characters, and any
+        leading or trailing dots and spaces (Windows silently drops trailing
+        ones, and a leading ".." is what is left of a "..\\.." path attempt).
+        """
+        cleaned = ''.join(
+            ch for ch in text
+            if ch not in cls.INVALID_FILENAME_CHARS and ord(ch) >= 32
+        )
+        return cleaned.strip('. ')
+
+    @classmethod
+    def parse(cls, text: str, add_counter: bool = True) -> List[Tuple[str, str]]:
+        """
+        Split a pattern into its parts
+
+        Args:
+            text: Pattern as typed
+            add_counter: Add the counter to the end when the pattern has none
+
+        Returns:
+            List of (kind, value) tuples, in order:
+                ('text', 'IMG_')       literal text; commas are already underscores
+                ('alt', 'Christmas')   alt text, already cleaned for a file name
+                ('item', 'year')       an item, its name in lower case
+                ('unknown', '{foo}')   something in braces that is not an item
+        """
+        tokens: List[Tuple[str, str]] = []
+        text = (text or '').strip()
+        pos = 0
+
+        for match in cls.TOKEN_RE.finditer(text):
+            if match.start() > pos:
+                tokens.append(('text', cls._literal(text[pos:match.start()])))
+            if match.group(1) is not None:
+                tokens.append(('alt', cls.sanitize_alt_text(match.group(1))))
+            else:
+                name = match.group(2).strip().lower()
+                if name in cls.ITEM_NAMES:
+                    tokens.append(('item', name))
+                else:
+                    tokens.append(('unknown', match.group(0)))
+            pos = match.end()
+
+        if pos < len(text):
+            tokens.append(('text', cls._literal(text[pos:])))
+
+        if add_counter and ('item', 'counter') not in tokens:
+            if tokens and not cls._ends_with_separator(tokens[-1]):
+                tokens.append(('text', '_'))
+            tokens.append(('item', 'counter'))
+
+        return tokens
+
+    @staticmethod
+    def _literal(text: str) -> str:
+        """Literal text of a pattern: a comma (and the spaces round it) is an underscore."""
+        return re.sub(r'\s*,\s*', '_', text)
+
+    @staticmethod
+    def _ends_with_separator(token: Tuple[str, str]) -> bool:
+        """True when the counter can follow this part without an extra underscore."""
+        kind, value = token
+        return kind in ('text', 'alt') and value.endswith(('_', '-', '.', ' '))
+
+    @classmethod
+    def check(cls, text: str) -> List[str]:
+        """
+        Find what has to be fixed before a pattern can be used
+
+        Nothing is changed or stripped here (only alt text is cleaned up); the
+        user is told what is wrong instead.
+
+        Args:
+            text: Pattern as typed
+
+        Returns:
+            List of plain-language problems; empty when the pattern is fine
+        """
+        text = (text or '').strip()
+        if not text:
+            return ["The Custom Pattern box is empty."]
+
+        problems: List[str] = []
+        items = ' '.join(f'{{{name}}}' for name in cls.ITEM_NAMES)
+
+        for kind, value in cls.parse(text, add_counter=False):
+            if kind == 'unknown':
+                shown = value if len(value) <= 28 else value[:25] + '...}'
+                inner = value[1:-1].strip().lower().replace(' ', '_')
+                if inner.startswith(('alt_text', 'alttext')):
+                    problems.append(
+                        f'{shown} is not written correctly. Alt text needs straight double '
+                        f'quotes, with no quote marks inside the text: {{alt_text"your text"}}'
+                    )
+                else:
+                    problems.append(
+                        f'{shown} is not an item. Use {items} or {{alt_text"your text"}}.'
+                    )
+            elif kind == 'text':
+                if '{' in value or '}' in value:
+                    problems.append("There is a { or } that is not part of an item.")
+                bad = sorted({ch for ch in value if ch in INVALID_FILENAME_CHARS})
+                if bad:
+                    removed = "it is removed" if len(bad) == 1 else "they are removed"
+                    problems.append(
+                        "A file name cannot contain " + "  ".join(bad)
+                        + f"  (inside alt text {removed} for you)."
+                    )
+                if any(ord(ch) < 32 for ch in value):
+                    problems.append("The pattern contains a character that cannot be typed in a file name.")
+            elif kind == 'alt' and not value:
+                problems.append(
+                    "An alt text has nothing left once the characters a file name "
+                    "cannot contain are removed."
+                )
+
+        if not problems:
+            sample = cls(text).generate_filename("Base", ".ext", 1, None)
+            reason = invalid_filename_reason(sample)
+            if reason:
+                problems.append(f"This pattern makes a name Windows cannot use, because {reason}.")
+
+        # Keep the first mention of each problem, in order
+        return list(dict.fromkeys(problems))
+
+    @property
+    def has_counter(self) -> bool:
+        return ('item', 'counter') in self._tokens
+
+    @property
+    def uses_base_name(self) -> bool:
+        return False
+
+    @property
+    def uses_file_date(self) -> bool:
+        return any(kind == 'item' and value in self.DATE_ITEMS for kind, value in self._tokens)
 
     def generate_filename(
         self,
@@ -191,30 +521,44 @@ class CustomPattern(RenamePattern):
         file_path: Optional[str] = None
     ) -> str:
         """Generate filename with custom pattern"""
-        # Get datetime
-        if file_path and os.path.exists(file_path):
-            timestamp = os.path.getmtime(file_path)
-            dt = datetime.fromtimestamp(timestamp)
-        else:
-            dt = datetime.now()
+        # Get datetime (today's date when there is no file or its date cannot be read)
+        dt, _readable = read_file_datetime(file_path)
 
         # Get original name if available
         original_name = base_name
         if file_path:
             original_name = os.path.splitext(os.path.basename(file_path))[0]
 
-        # Replace placeholders
-        result = self.pattern_string
-        result = result.replace('{counter}', str(counter).zfill(self.padding))
-        result = result.replace('{date}', dt.strftime('%Y%m%d'))
-        result = result.replace('{time}', dt.strftime('%H%M%S'))
-        result = result.replace('{datetime}', dt.strftime('%Y%m%d_%H%M%S'))
-        result = result.replace('{year}', dt.strftime('%Y'))
-        result = result.replace('{month}', dt.strftime('%m'))
-        result = result.replace('{day}', dt.strftime('%d'))
-        result = result.replace('{original}', original_name)
+        values = {
+            'counter': str(counter).zfill(self.padding),
+            'date': dt.strftime('%Y%m%d'),
+            'time': dt.strftime('%H%M%S'),
+            'datetime': dt.strftime('%Y%m%d_%H%M%S'),
+            'year': dt.strftime('%Y'),
+            'month': dt.strftime('%m'),
+            'day': dt.strftime('%d'),
+            'original': original_name,
+        }
 
-        return f"{result}{extension}"
+        # Each part is written once and never re-read, so text that comes from
+        # a file name or from alt text is never mistaken for an item or a comma.
+        parts = [values[value] if kind == 'item' else value for kind, value in self._tokens]
+
+        return f"{''.join(parts)}{extension}"
+
+    def name_regex(self, base_name: str, extension: str) -> Pattern[str]:
+        """Match any name this pattern can produce, whatever the date, number or original name"""
+        parts = []
+        seen_counter = False
+        for kind, value in self._tokens:
+            if kind != 'item':
+                parts.append(re.escape(value))
+            elif value == 'counter':
+                parts.append(_counter_regex(self.padding, first=not seen_counter))
+                seen_counter = True
+            else:
+                parts.append(self._ITEM_REGEX[value])
+        return _name_regex(''.join(parts), extension)
 
 
 class PatternFactory:
@@ -250,8 +594,7 @@ class PatternFactory:
 
         elif pattern_type == PatternType.PREFIX:
             return PrefixPattern(
-                prefix=kwargs.get('prefix', 'file'),
-                keep_original_name=kwargs.get('keep_original_name', True)
+                prefix=kwargs.get('prefix', 'file')
             )
 
         elif pattern_type == PatternType.CUSTOM:

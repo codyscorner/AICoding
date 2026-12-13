@@ -9,6 +9,8 @@ from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
 from typing import TYPE_CHECKING
 
+from rename_patterns import CustomPattern, DateTimeFormat, datetime_label
+
 if TYPE_CHECKING:
     from ui.main_window_qt import MainWindowQt
 
@@ -141,10 +143,7 @@ class EditTemplateDialogQt(QDialog):
 
         datetime_layout.addWidget(QLabel("DateTime Format:"))
         self.datetime_format_combo = QComboBox()
-        self.datetime_format_combo.addItems([
-            "YYYYMMDD", "YYYY_MM_DD", "YYYYMMDD_HHMMSS",
-            "YYYY_MM_DD_HH_MM_SS", "MMDDYYYY", "DDMMYYYY"
-        ])
+        self.datetime_format_combo.addItems([fmt.label for fmt in DateTimeFormat])
         datetime_layout.addWidget(self.datetime_format_combo)
 
         self.include_counter_check = QCheckBox("Include counter")
@@ -160,12 +159,15 @@ class EditTemplateDialogQt(QDialog):
         custom_layout.setContentsMargins(0, 5, 0, 0)
 
         custom_layout.addWidget(QLabel("Custom Pattern:"))
-        hint_label = QLabel("Available: {counter}, {date}, {time}, {datetime}, {year}, {month}, {day}, {original}")
+        hint_label = QLabel(CustomPattern.HINT)
+        hint_label.setWordWrap(True)
         hint_font = QFont("Arial", 9)
         hint_font.setItalic(True)
         hint_label.setFont(hint_font)
+        hint_label.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(hint_label)
         self.custom_pattern_entry = QLineEdit()
+        self.custom_pattern_entry.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(self.custom_pattern_entry)
 
         self.custom_pattern_widget.setVisible(False)
@@ -232,7 +234,7 @@ class EditTemplateDialogQt(QDialog):
             self.pattern_type_combo.setCurrentIndex(idx)
 
         datetime_format = self.template_data.get("datetime_format", "YYYYMMDD")
-        idx = self.datetime_format_combo.findText(datetime_format)
+        idx = self.datetime_format_combo.findText(datetime_label(datetime_format))
         if idx >= 0:
             self.datetime_format_combo.setCurrentIndex(idx)
 
@@ -316,6 +318,18 @@ class EditTemplateDialogQt(QDialog):
     def _save_template(self) -> None:
         """Save the edited template"""
         settings = self._get_edited_settings()
+
+        # A template is only saved with a Custom Pattern that can actually run
+        if settings["pattern_type"] == "custom":
+            problems = CustomPattern.check(settings["custom_pattern"])
+            if problems:
+                QMessageBox.warning(
+                    self,
+                    "Custom Pattern",
+                    "The Custom Pattern cannot be used yet:\n\n" + "\n\n".join(problems)
+                    + "\n\nThe template has not been saved.",
+                )
+                return
 
         if self.app.template_manager.save_template(self.template_name, settings):
             self.app.add_status(f"Template '{self.template_name}' updated successfully.")

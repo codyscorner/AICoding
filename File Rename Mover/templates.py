@@ -1,9 +1,10 @@
 """Template management for File Rename Mover application"""
 
-import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from datetime import datetime
+
+from json_files import damaged_message, read_json_object, set_aside, write_json_atomic
 
 
 class TemplateManager:
@@ -33,17 +34,31 @@ class TemplateManager:
             templates_path: Path to the templates JSON file
         """
         self.templates_path = templates_path
+        # Set when the templates file was damaged; the window tells the user
+        self.load_warning: Optional[str] = None
         self._templates: Dict[str, Dict[str, Any]] = self._load()
 
     def _load(self) -> Dict[str, Dict[str, Any]]:
         """Load templates from file"""
-        if self.templates_path.exists():
-            try:
-                with open(self.templates_path, 'r') as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, OSError):
-                pass
-        return {}
+        data, kept_as, damaged = read_json_object(self.templates_path)
+        if data is None:
+            if damaged:
+                self.load_warning = damaged_message(
+                    "templates", self.templates_path, kept_as,
+                    "No templates are loaded. Your templates are still in the kept file, "
+                    "and the list is empty until you save a template."
+                )
+            return {}
+
+        good = {name: t for name, t in data.items() if isinstance(t, dict)}
+        if len(good) != len(data):
+            skipped = len(data) - len(good)
+            copy = set_aside(self.templates_path, copy=True)
+            self.load_warning = damaged_message(
+                "templates", self.templates_path, copy,
+                f"{skipped} template(s) in it were not valid and are left out. The others are loaded."
+            )
+        return good
 
     def _save(self) -> bool:
         """
@@ -52,12 +67,7 @@ class TemplateManager:
         Returns:
             True if successful, False otherwise
         """
-        try:
-            with open(self.templates_path, 'w') as f:
-                json.dump(self._templates, f, indent=4)
-            return True
-        except OSError:
-            return False
+        return write_json_atomic(self.templates_path, self._templates)
 
     def get_template_names(self) -> List[str]:
         """

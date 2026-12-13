@@ -5,6 +5,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
+from file_dates import read_file_datetime
+
 
 class FolderStructure(Enum):
     """Folder organization structures"""
@@ -56,10 +58,9 @@ class FolderOrganizer:
         if structure == FolderStructure.FLAT:
             return ""
 
-        # Get datetime
-        if use_file_date and os.path.exists(file_path):
-            timestamp = os.path.getmtime(file_path)
-            dt = datetime.fromtimestamp(timestamp)
+        # Get datetime (today's date when the file's own date cannot be read)
+        if use_file_date:
+            dt, _readable = read_file_datetime(file_path)
         else:
             dt = datetime.now()
 

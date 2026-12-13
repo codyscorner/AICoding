@@ -242,7 +242,9 @@ class ManageTemplatesDialogQt(QDialog):
 
             if self.app.template_manager.rename_template(old_name, new_name):
                 self._refresh_list()
-                self.app._refresh_template_list()
+                # Keep showing the same template, under its new name if it was the one renamed
+                shown = self.app.template_combo.currentText()
+                self.app._refresh_template_list(new_name if shown == old_name else None)
                 # Select the renamed item
                 items = self.template_listbox.findItems(new_name, Qt.MatchExactly)
                 if items:

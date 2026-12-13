@@ -6,17 +6,18 @@ from PySide6.QtWidgets import (
     QScrollArea, QFrame, QFileDialog, QMessageBox, QSizePolicy,
     QProgressBar, QApplication
 )
-from PySide6.QtCore import Qt, Slot, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, Slot, QThread, Signal, QTimer, QSize
 from PySide6.QtGui import QFont, QIcon, QCloseEvent
+import html
 import os
 from pathlib import Path
-from typing import Optional, Callable
+from typing import List, Optional, Callable
 
 from config import ConfigManager
-from file_operations import FileRenamer, FileScanner
+from file_operations import FileRenamer, FileScanner, RenamePlan, RunOutcome
 from ui.styles_qt import ThemeManager
 from sorting import SortBy, SortOrder
-from rename_patterns import PatternType, DateTimeFormat, PatternFactory
+from rename_patterns import PatternType, DateTimeFormat, PatternFactory, CustomPattern, datetime_label
 from folder_organization import FolderStructure, FolderOrganizer
 from templates import TemplateManager
 
@@ -112,12 +113,27 @@ class ExtensionCombo(QComboBox):
                     break
 
 
+class StatusList(QListWidget):
+    """
+    The status list: it takes all the height the form has left over.
+
+    A plain list asks for 192 px, and the scroll area round the form treats
+    that wish as a need. With the taller pattern sections (datetime, custom)
+    the form then came out a few pixels taller than the window and grew a
+    scroll bar. Asking for no more than the minimum keeps the form inside the
+    window; the list still stretches to fill whatever room there is.
+    """
+
+    def sizeHint(self) -> QSize:
+        return QSize(256, self.minimumHeight())
+
+
 class RenameWorker(QThread):
     """Worker thread for file rename/move operations."""
 
     status_updated = Signal(str)
     progress_updated = Signal(int, int, str)
-    operation_finished = Signal(list)
+    operation_finished = Signal(object)  # RunOutcome
 
     def __init__(
         self,
@@ -162,20 +178,24 @@ class RenameWorker(QThread):
             base_name_folder=self._base_name_folder,
         )
         try:
-            results = file_renamer.move_and_rename(
+            outcome = file_renamer.move_and_rename(
                 self._source_folder,
                 self._dest_folder,
                 self._extension,
                 self._base_name,
             )
-            self.operation_finished.emit(results or [])
         except Exception as e:
+            # move_and_rename reports its own errors; this is only a safety net
             self.status_updated.emit(f"Error: {e}")
-            self.operation_finished.emit([])
+            outcome = RunOutcome(stopped=str(e))
+        self.operation_finished.emit(outcome)
 
 
 class MainWindowQt(QMainWindow):
     """Enhanced main application window with advanced features (PySide6 version)"""
+
+    # The made-up file name the Example line is worked out from
+    EXAMPLE_ORIGINAL = "IMG_4021"
 
     def __init__(self, config_manager: ConfigManager, version: str, template_manager: TemplateManager):
         """
@@ -199,6 +219,8 @@ class MainWindowQt(QMainWindow):
 
         self._worker: Optional[RenameWorker] = None
         self._pending_config: dict = {}
+        self._close_when_done = False  # the user asked to close while files were still moving
+        self._close_question: Optional[QMessageBox] = None  # "stop and close?" while it is on screen
 
         # Set up window
         self.setWindowTitle(f"File Rename Mover (V-{self.version})")
@@ -220,6 +242,19 @@ class MainWindowQt(QMainWindow):
         # Update examples
         self._update_example()
         self._update_folder_example()
+
+        # A damaged settings or templates file is reported once the window is up
+        QTimer.singleShot(0, self._show_load_warnings)
+
+    @Slot()
+    def _show_load_warnings(self) -> None:
+        """Tell the user when the settings or templates file could not be read"""
+        for manager in (self.config, self.template_manager):
+            warning = getattr(manager, "load_warning", None)
+            if warning:
+                manager.load_warning = None
+                self.add_status(warning.splitlines()[0])
+                QMessageBox.warning(self, "A saved file was damaged", warning)
 
     def _setup_ui(self) -> None:
         """Set up the main UI components"""
@@ -436,10 +471,7 @@ class MainWindowQt(QMainWindow):
 
         datetime_layout.addWidget(QLabel("DateTime Format:"))
         self.datetime_format_combo = QComboBox()
-        self.datetime_format_combo.addItems([
-            "YYYYMMDD", "YYYY_MM_DD", "YYYYMMDD_HHMMSS",
-            "YYYY_MM_DD_HH_MM_SS", "MMDDYYYY", "DDMMYYYY"
-        ])
+        self.datetime_format_combo.addItems([fmt.label for fmt in DateTimeFormat])
         datetime_layout.addWidget(self.datetime_format_combo)
 
         self.include_counter_check = QCheckBox("Include counter")
@@ -455,13 +487,17 @@ class MainWindowQt(QMainWindow):
         custom_layout.setContentsMargins(0, 5, 0, 0)
 
         custom_layout.addWidget(QLabel("Custom Pattern:"))
-        hint_label = self._create_italic_label(
-            "Available: {counter}, {date}, {time}, {datetime}, {year}, {month}, {day}, {original}"
-        )
-        hint_label.setWordWrap(True)
-        custom_layout.addWidget(hint_label)
+        # Doubles as the place where a problem with the pattern is shown while
+        # typing, so it always keeps room for two lines and the form never jumps.
+        self.custom_hint_label = self._create_italic_label(CustomPattern.HINT)
+        self.custom_hint_label.setWordWrap(True)
+        self.custom_hint_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.custom_hint_label.setMinimumHeight(self.custom_hint_label.fontMetrics().lineSpacing() * 2)
+        self.custom_hint_label.setToolTip(CustomPattern.HELP)
+        custom_layout.addWidget(self.custom_hint_label)
         self.custom_pattern_entry = QLineEdit()
         self.custom_pattern_entry.setText("{counter}")
+        self.custom_pattern_entry.setToolTip(CustomPattern.HELP)
         custom_layout.addWidget(self.custom_pattern_entry)
 
         self.custom_pattern_widget.setVisible(False)
@@ -487,6 +523,7 @@ class MainWindowQt(QMainWindow):
             "Any date organization above is created inside the Base Name folder."
         )
         self.base_name_folder_check.stateChanged.connect(self._update_folder_example)
+        self.base_name_folder_check.stateChanged.connect(self._update_example)
         parent_layout.addWidget(self.base_name_folder_check)
 
         # Example label
@@ -541,7 +578,7 @@ class MainWindowQt(QMainWindow):
         self.progress_label.setFont(progress_font)
         parent_layout.addWidget(self.progress_label)
 
-        self.status_listbox = QListWidget()
+        self.status_listbox = StatusList()
         self.status_listbox.setMinimumHeight(150)
         self.status_listbox.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         parent_layout.addWidget(self.status_listbox, 1)
@@ -551,8 +588,7 @@ class MainWindowQt(QMainWindow):
 
     def _load_from_config(self) -> None:
         """Load values from configuration"""
-        self.source_entry.setText(self.config.get("default_source_folder", ""))
-        self.dest_entry.setText(self.config.get("default_destination_folder", ""))
+        self._show_starting_folders()
         self.ext_entry.setText(self.config.get("last_extension", ""))
         self.rename_entry.setText(self.config.get("last_rename_to", ""))
 
@@ -574,7 +610,7 @@ class MainWindowQt(QMainWindow):
             self.pattern_type_combo.setCurrentIndex(idx)
 
         datetime_format = self.config.get("datetime_format", "YYYYMMDD")
-        idx = self.datetime_format_combo.findText(datetime_format)
+        idx = self.datetime_format_combo.findText(datetime_label(datetime_format))
         if idx >= 0:
             self.datetime_format_combo.setCurrentIndex(idx)
 
@@ -625,7 +661,7 @@ class MainWindowQt(QMainWindow):
     @Slot()
     def _browse_source(self) -> None:
         """Handle source folder browse button"""
-        initial_dir = self.source_entry.text() or self.config.get("default_source_folder", "")
+        initial_dir = self.source_entry.text() or self._starting_folder("source")
         folder = QFileDialog.getExistingDirectory(
             self,
             "Select Source Folder",
@@ -633,14 +669,14 @@ class MainWindowQt(QMainWindow):
         )
         if folder:
             self.source_entry.setText(folder)
-            self.config.set("default_source_folder", folder)
+            self.config.set("last_source_folder", folder)
             self.config.save()
             self.add_status(f"Source folder selected: {folder}")
 
     @Slot()
     def _browse_destination(self) -> None:
         """Handle destination folder browse button"""
-        initial_dir = self.dest_entry.text() or self.config.get("default_destination_folder", "")
+        initial_dir = self.dest_entry.text() or self._starting_folder("destination")
         folder = QFileDialog.getExistingDirectory(
             self,
             "Select Destination Folder",
@@ -648,7 +684,7 @@ class MainWindowQt(QMainWindow):
         )
         if folder:
             self.dest_entry.setText(folder)
-            self.config.set("default_destination_folder", folder)
+            self.config.set("last_destination_folder", folder)
             self.config.save()
             self.add_status(f"Destination folder selected: {folder}")
 
@@ -691,35 +727,70 @@ class MainWindowQt(QMainWindow):
         else:
             self.ext_label.setText("Extension:  (no files found in source)")
 
+    def _custom_pattern_problems(self) -> List[str]:
+        """What is wrong with the Custom Pattern box right now ([] when it is not in use or fine)."""
+        if self.pattern_type_combo.currentText() != "custom":
+            return []
+        return CustomPattern.check(self.custom_pattern_entry.text())
+
+    def _update_custom_hint(self, problems: List[str]) -> None:
+        """Show the first problem with the pattern in place of the hint, or the hint when all is well."""
+        if not problems:
+            self.custom_hint_label.setTextFormat(Qt.PlainText)
+            self.custom_hint_label.setText(CustomPattern.HINT)
+            return
+
+        text = problems[0]
+        if len(problems) > 1:
+            text += f"  (+{len(problems) - 1} more)"
+        # Solid light text behind a coloured dot: tinted text sinks into the dark theme
+        self.custom_hint_label.setTextFormat(Qt.RichText)
+        self.custom_hint_label.setText(
+            f'<span style="color:#ffb300;">&#9679;</span> '
+            f'<span style="color:{self.colors["input_fg"]};">{html.escape(text)}</span>'
+        )
+
     @Slot()
     def _update_example(self) -> None:
         """Update the example filename as user types"""
         try:
+            problems = self._custom_pattern_problems()
+            self._update_custom_hint(problems)
+
             base_name = self.rename_entry.text().strip()
             extension = self.ext_entry.text().strip()
 
             if not extension.startswith('.') and extension:
                 extension = '.' + extension
 
-            if not base_name:
-                self.example_label.setText("")
+            if problems:
+                self.example_label.setText("Example: (fix the Custom Pattern first)")
                 return
 
             # Create pattern
             pattern_type = PatternType(self.pattern_type_combo.currentText())
             pattern = self._create_pattern(pattern_type)
 
-            # Generate example filename
+            if not base_name and self._base_name_needed(pattern):
+                self.example_label.setText("")
+                return
+
+            # Generate the example from a made-up original file, so the
+            # parts that come from a file's own name show what they will be
             example_filename = pattern.generate_filename(
                 base_name,
                 extension,
                 1,
-                None
+                f"{self.EXAMPLE_ORIGINAL}{extension}"
             )
 
             self.example_label.setText(f"Example: {example_filename}")
         except Exception:
             self.example_label.setText("")
+
+    def _base_name_needed(self, pattern) -> bool:
+        """The Base Name box must be filled in when a name or a folder is built from it"""
+        return pattern.uses_base_name or self.base_name_folder_check.isChecked()
 
     @Slot()
     def _update_folder_example(self) -> None:
@@ -740,7 +811,7 @@ class MainWindowQt(QMainWindow):
             return PatternFactory.create_pattern(PatternType.NUMBERING)
 
         elif pattern_type == PatternType.DATETIME:
-            dt_format = DateTimeFormat[self.datetime_format_combo.currentText()]
+            dt_format = DateTimeFormat.from_label(self.datetime_format_combo.currentText())
             return PatternFactory.create_pattern(
                 PatternType.DATETIME,
                 datetime_format=dt_format,
@@ -751,8 +822,7 @@ class MainWindowQt(QMainWindow):
         elif pattern_type == PatternType.PREFIX:
             return PatternFactory.create_pattern(
                 PatternType.PREFIX,
-                prefix=self.rename_entry.text().strip(),
-                keep_original_name=True
+                prefix=self.rename_entry.text().strip()
             )
 
         elif pattern_type == PatternType.CUSTOM:
@@ -791,7 +861,14 @@ class MainWindowQt(QMainWindow):
         if not extension:
             QMessageBox.critical(self, "Error", "Please enter a file extension")
             return None
-        if not base_name:
+        # The Base Name is only asked for when the names (or the base-name
+        # folder) are built from it; a Custom Pattern can do without it.
+        try:
+            name_pattern = self._create_pattern(PatternType(self.pattern_type_combo.currentText()))
+            base_name_needed = self._base_name_needed(name_pattern)
+        except ValueError:
+            base_name_needed = True
+        if not base_name and base_name_needed:
             QMessageBox.critical(self, "Error", "Please enter a base name")
             return None
 
@@ -800,9 +877,22 @@ class MainWindowQt(QMainWindow):
         try:
             FileValidator.validate_folder_exists(source_folder)
             FileValidator.validate_extension(extension)
-            FileValidator.validate_rename_pattern(base_name)
+            if base_name:
+                FileValidator.validate_rename_pattern(base_name)
         except ValueError as e:
             QMessageBox.critical(self, "Validation Error", str(e))
+            return None
+
+        # A Custom Pattern is checked before anything runs. What was typed is
+        # never altered here: the user is told what to fix instead.
+        problems = self._custom_pattern_problems()
+        if problems:
+            QMessageBox.critical(
+                self,
+                "Custom Pattern",
+                "The Custom Pattern cannot be used yet:\n\n" + "\n\n".join(problems)
+                + "\n\nNothing has been moved.",
+            )
             return None
 
         try:
@@ -852,23 +942,98 @@ class MainWindowQt(QMainWindow):
             base_name_folder=op["base_name_folder"],
         )
         try:
-            preview = renamer.generate_preview(
-                op["source_folder"], op["extension"], op["base_name"], op["dest_folder"]
+            # The very plan Move and Rename would carry out
+            plan = renamer.build_plan(
+                op["source_folder"], op["dest_folder"], op["extension"], op["base_name"]
             )
         except Exception as e:
             QMessageBox.critical(self, "Preview Error", str(e))
             return
 
         self.status_listbox.clear()
-        if not preview:
-            self.add_status(f"Preview: no '{op['extension']}' files found in source folder")
+        if not plan.items:
+            self.add_status(f"Preview: no '{plan.extension}' files found in source folder")
             return
 
-        self.add_status(f"Preview: {len(preview)} file(s) would be moved to {op['dest_folder']}")
-        for original, new_path in preview:
-            self.add_status(f"  {original} → {new_path}")
+        for line in self._describe_plan(plan):
+            self.add_status(line)
         self.add_status("Preview only — nothing has been moved.")
         self.status_listbox.scrollToTop()
+
+        if plan.blocking_reason:
+            self._explain_blocked(plan.blocking_reason, plan, preview=True)
+
+    @staticmethod
+    def _describe_plan(plan: RenamePlan) -> List[str]:
+        """Status-list lines for a plan: problems first, then every planned move."""
+        lines = []
+        moves = plan.moves
+        total = len(plan.items)
+        if plan.blocking_reason:
+            stuck = len(plan.invalid) + len(plan.clashes)
+            lines.append(
+                f"Preview: nothing would be moved. {stuck} of {total} file(s) have a problem "
+                f"with their new name, marked ✖ below"
+            )
+        elif (
+            moves
+            and not any(item.subfolder for item in moves)
+            and FileRenamer._same_folder(plan.source_folder, plan.dest_folder)
+        ):
+            lines.append(f"Preview: {len(moves)} of {total} file(s) would be renamed in {plan.dest_folder}")
+        else:
+            lines.append(f"Preview: {len(moves)} of {total} file(s) would be moved to {plan.dest_folder}")
+        if plan.highest_existing > 0:
+            lines.append(
+                f"  Numbering continues at {plan.highest_existing + 1} "
+                f"(highest already in the destination: {plan.highest_existing})"
+            )
+        if plan.kept:
+            lines.append(f"  {len(plan.kept)} file(s) already fit the pattern and would be left alone")
+
+        for item in plan.invalid:
+            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (Windows cannot use this name: {item.note})")
+        for item in plan.clashes:
+            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (another file gets this same name)")
+        for item in plan.taken:
+            lines.append(f"  ✖ {item.source_name} → {item.shown_path}   (this name already exists in the destination)")
+        for item in plan.errors:
+            lines.append(f"  ✖ {item.source_name}   ({item.note})")
+
+        for item in moves:
+            note = f"   ({item.note})" if item.note else ""
+            lines.append(f"  {item.source_name} → {item.shown_path}{note}")
+        return lines
+
+    def _explain_blocked(self, reason: str, plan: Optional[RenamePlan], preview: bool = False) -> None:
+        """
+        Tell the user why nothing can be moved, and offer the one-click fix when there is one.
+
+        Several files getting one name can only happen with the datetime pattern
+        when its counter is switched off (numbering and custom always count).
+        """
+        title = "Nothing would be moved" if preview else "Nothing was moved"
+        can_add_counter = (
+            plan is not None
+            and bool(plan.clashes)
+            and self.pattern_type_combo.currentText() == "datetime"
+            and not self.include_counter_check.isChecked()
+        )
+        if can_add_counter:
+            reply = QMessageBox.question(
+                self,
+                title,
+                f"{reason}\n\nNothing has been moved.\n\n"
+                f"Turn on \"Include counter\" so every file gets its own name?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Yes:
+                self.include_counter_check.setChecked(True)
+                self.add_status("\"Include counter\" switched on. Press Preview or Move and Rename again.")
+            return
+
+        QMessageBox.critical(self, title, f"{reason}\n\nNothing has been moved.")
 
     @Slot()
     def _move_and_rename(self) -> None:
@@ -945,9 +1110,20 @@ class MainWindowQt(QMainWindow):
             self.cancel_button.setEnabled(False)
             self.add_status("Cancelling operation...")
 
-    @Slot(list)
-    def _on_worker_finished(self, results: list) -> None:
-        cancelled = bool(self._worker and self._worker._cancelled)
+    @Slot(object)
+    def _on_worker_finished(self, outcome: RunOutcome) -> None:
+        # run() returns right after reporting. Make sure the thread has really
+        # ended before the last reference to it is dropped: destroying a QThread
+        # that is still running takes the whole application down.
+        worker = self._worker
+        if worker is not None:
+            worker.wait()
+        self._worker = None
+
+        # The run is over, so a "stop and close?" question still on screen has
+        # nothing left to ask. It is taken away and counts as a No.
+        if self._close_question is not None:
+            self._close_question.reject()
 
         self.progress_bar.setVisible(False)
         self.progress_label.setVisible(False)
@@ -955,44 +1131,93 @@ class MainWindowQt(QMainWindow):
         self.preview_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
 
-        if cancelled:
-            self.add_status("Operation cancelled.")
-        else:
-            success_count = sum(1 for r in results if r.success)
-            error_count = sum(1 for r in results if not r.success)
-            if error_count == 0 and success_count > 0:
-                QMessageBox.information(self, "Success", f"Successfully moved and renamed {success_count} files")
-            elif success_count > 0:
-                QMessageBox.warning(
-                    self,
-                    "Completed with errors",
-                    f"Moved {success_count} files with {error_count} errors. Check status for details.",
-                )
-            elif error_count == 0:
-                QMessageBox.information(self, "No Files", "No files were found to process")
-
         for key, value in self._pending_config.items():
             self.config.set(key, value)
         self.config.save()
 
-        self._worker = None
+        self._show_outcome(outcome)
+
+        if self._close_when_done:
+            self._close_when_done = False
+            self.close()
+
+    def _show_outcome(self, outcome: RunOutcome) -> None:
+        """Tell the user how the run ended. Every run ends with a message, whatever happened."""
+        if outcome.blocked:
+            self._explain_blocked(outcome.blocked, outcome.plan)
+            return
+
+        moved, kept, failed = outcome.moved, outcome.kept, outcome.failed
+        counts = [f"Moved and renamed: {moved}"]
+        if kept:
+            counts.append(f"Already named, left alone: {kept}")
+        if failed:
+            counts.append(f"Not moved: {failed}")
+        summary = "\n".join(counts)
+        untouched = "Files that were not reached have not been touched."
+
+        if outcome.stopped:
+            QMessageBox.critical(
+                self,
+                "The run stopped early",
+                f"The run stopped because of an error:\n{outcome.stopped}\n\n{summary}\n\n{untouched}",
+            )
+        elif outcome.cancelled:
+            self.add_status("Operation cancelled.")
+            QMessageBox.information(
+                self,
+                "Stopped",
+                f"Stopped at your request.\n\n{summary}\n\n{untouched}",
+            )
+        elif outcome.found == 0:
+            extension = outcome.plan.extension if outcome.plan else self.ext_entry.text().strip()
+            QMessageBox.information(
+                self, "No Files", f"No '{extension}' files were found in the source folder."
+            )
+        elif failed == 0 and moved == 0:
+            QMessageBox.information(
+                self,
+                "Nothing to do",
+                f"All {kept} file(s) already fit the pattern, so nothing was renamed.",
+            )
+        elif failed == 0:
+            QMessageBox.information(self, "Success", summary)
+        else:
+            first = outcome.first_error or "see the status list"
+            text = f"{summary}\n\nFirst problem:\n{first}\n\nThe status list shows every file that was not moved."
+            if moved > 0:
+                QMessageBox.warning(self, "Completed with errors", text)
+            else:
+                QMessageBox.critical(self, "No files were moved", text)
 
     @Slot(str)
     def _on_source_dropped(self, folder: str) -> None:
-        self.config.set("default_source_folder", folder)
+        self.config.set("last_source_folder", folder)
         self.config.save()
         self.add_status(f"Source folder selected: {folder}")
 
     @Slot(str)
     def _on_dest_dropped(self, folder: str) -> None:
-        self.config.set("default_destination_folder", folder)
+        self.config.set("last_destination_folder", folder)
         self.config.save()
         self.add_status(f"Destination folder selected: {folder}")
 
+    def _starting_folder(self, which: str) -> str:
+        """
+        The folder the form starts with: the default chosen in Settings, or,
+        when none is chosen, the one used last time. Browsing, dropping and
+        closing only change the "last" folders, never the defaults.
+        """
+        return (self.config.get(f"default_{which}_folder", "")
+                or self.config.get(f"last_{which}_folder", ""))
+
+    def _show_starting_folders(self) -> None:
+        self.source_entry.setText(self._starting_folder("source"))
+        self.dest_entry.setText(self._starting_folder("destination"))
+
     def update_from_config(self) -> None:
-        """Update UI fields from configuration"""
-        self.source_entry.setText(self.config.get("default_source_folder", ""))
-        self.dest_entry.setText(self.config.get("default_destination_folder", ""))
+        """Update UI fields from configuration (called after Settings is saved)"""
+        self._show_starting_folders()
 
     def _get_current_settings(self) -> dict:
         """Get all current UI settings as a dictionary"""
@@ -1038,7 +1263,7 @@ class MainWindowQt(QMainWindow):
                 self.pattern_type_combo.setCurrentIndex(idx)
 
         if "datetime_format" in settings:
-            idx = self.datetime_format_combo.findText(settings["datetime_format"] or "YYYYMMDD")
+            idx = self.datetime_format_combo.findText(datetime_label(settings["datetime_format"] or "YYYYMMDD"))
             if idx >= 0:
                 self.datetime_format_combo.setCurrentIndex(idx)
 
@@ -1059,17 +1284,29 @@ class MainWindowQt(QMainWindow):
         # Update pattern UI visibility
         self._on_pattern_type_changed()
 
-    def _refresh_template_list(self) -> None:
-        """Refresh the template dropdown with current templates"""
-        current_text = self.template_combo.currentText()
+    def _refresh_template_list(self, select: Optional[str] = None) -> None:
+        """
+        Refresh the template dropdown with the current templates
+
+        Only the list changes. The form is left exactly as it is: loading a
+        template is something the user asks for, never a side effect of
+        editing, renaming, duplicating or deleting one. The signals stay
+        blocked until the selection is restored, or putting it back would
+        count as the user choosing that template.
+
+        Args:
+            select: Template to show as selected (default: keep the current one)
+        """
+        wanted = select if select is not None else self.template_combo.currentText()
         self.template_combo.blockSignals(True)
-        self.template_combo.clear()
-        self.template_combo.addItems(self.template_manager.get_template_names())
-        self.template_combo.blockSignals(False)
-        # Try to restore selection
-        idx = self.template_combo.findText(current_text)
-        if idx >= 0:
-            self.template_combo.setCurrentIndex(idx)
+        try:
+            self.template_combo.clear()
+            self.template_combo.addItems(self.template_manager.get_template_names())
+            idx = self.template_combo.findText(wanted)
+            if idx >= 0:
+                self.template_combo.setCurrentIndex(idx)
+        finally:
+            self.template_combo.blockSignals(False)
 
     @Slot()
     def _load_template(self) -> None:
@@ -1102,9 +1339,54 @@ class MainWindowQt(QMainWindow):
         dialog = ManageTemplatesDialogQt(self, self)
         dialog.exec()
 
+    def _ask_stop_and_close(self) -> bool:
+        """
+        Ask whether to stop the run and close the window
+
+        Returns:
+            True only for a Yes given while the run is still going. If the run
+            ends while the question is on screen, the question is taken away
+            (see _on_worker_finished) and that counts as a No.
+        """
+        done, total = self.progress_bar.value(), self.progress_bar.maximum()
+        where = f"File {done} of {total} is being moved." if total > 0 else "Files are still being moved."
+        box = QMessageBox(
+            QMessageBox.Question,
+            "Files are still being moved",
+            f"{where}\n\nStop after the current file and close?",
+            QMessageBox.Yes | QMessageBox.No,
+            self,
+        )
+        box.setDefaultButton(QMessageBox.No)
+        self._close_question = box
+        try:
+            box.exec()
+        finally:
+            self._close_question = None
+
+        clicked = box.clickedButton()
+        said_yes = clicked is not None and box.standardButton(clicked) == QMessageBox.Yes
+        return said_yes and self._worker is not None
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save all current UI state when the window is closed"""
-        self.config.update(self._get_current_settings())
+        # Never close while files are moving: the worker thread would be torn
+        # down mid-file. Ask, stop after the current file, then close by itself.
+        # A run counts as going until _on_worker_finished has dealt with it.
+        if self._worker is not None:
+            if not self._close_when_done and self._close_question is None and self._ask_stop_and_close():
+                self._close_when_done = True
+                self._cancel_operation()
+                self.add_status("Closing as soon as the current file is finished...")
+            event.ignore()
+            return
+
+        settings = self._get_current_settings()
+        # The form's folders are remembered as the "last" ones; the defaults
+        # chosen in Settings are left as they are.
+        settings["last_source_folder"] = settings.pop("default_source_folder")
+        settings["last_destination_folder"] = settings.pop("default_destination_folder")
+        self.config.update(settings)
         self.config.set("last_template", self.template_combo.currentText())
         self.config.save()
         super().closeEvent(event)

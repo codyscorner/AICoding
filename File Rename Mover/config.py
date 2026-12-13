@@ -1,8 +1,9 @@
 """Configuration management for File Rename Mover application"""
 
-import json
 from pathlib import Path
 from typing import Dict, Any, Optional
+
+from json_files import damaged_message, read_json_object, write_json_atomic
 
 
 class ConfigManager:
@@ -22,7 +23,11 @@ class ConfigManager:
         "base_name_folder": False,
         "custom_pattern": "{counter}",
         "verify_hash": False,
-        "last_template": ""
+        "last_template": "",
+        # The folders the form had when it was last used. The "default" folders
+        # above are only changed in Settings, so they stay what the user chose.
+        "last_source_folder": "",
+        "last_destination_folder": ""
     }
 
     def __init__(self, config_path: Path):
@@ -33,26 +38,26 @@ class ConfigManager:
             config_path: Path to the configuration file
         """
         self.config_path = config_path
+        # Set when the settings file was damaged; the window tells the user
+        self.load_warning: Optional[str] = None
         self._config = self._load()
 
     def _load(self) -> Dict[str, Any]:
         """Load configuration from file or create default"""
-        if self.config_path.exists():
-            try:
-                with open(self.config_path, 'r') as f:
-                    config = json.load(f)
-                    # Merge with defaults to ensure all keys exist
-                    return {**self.DEFAULT_CONFIG, **config}
-            except (json.JSONDecodeError, OSError):
-                pass
+        config, kept_as, damaged = read_json_object(self.config_path)
+        if config is not None:
+            # Merge with defaults to ensure all keys exist
+            return {**self.DEFAULT_CONFIG, **config}
+
+        if damaged:
+            self.load_warning = damaged_message(
+                "settings", self.config_path, kept_as,
+                "The app started with its default settings instead."
+            )
 
         # Create default config file if it doesn't exist
         default_config = self.DEFAULT_CONFIG.copy()
-        try:
-            with open(self.config_path, 'w') as f:
-                json.dump(default_config, f, indent=4)
-        except OSError:
-            pass
+        write_json_atomic(self.config_path, default_config)
         return default_config
 
     def save(self) -> bool:
@@ -62,12 +67,7 @@ class ConfigManager:
         Returns:
             True if successful, False otherwise
         """
-        try:
-            with open(self.config_path, 'w') as f:
-                json.dump(self._config, f, indent=4)
-            return True
-        except OSError:
-            return False
+        return write_json_atomic(self.config_path, self._config)
 
     def get(self, key: str, default: Any = None) -> Any:
         """

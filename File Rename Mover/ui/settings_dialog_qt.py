@@ -86,7 +86,12 @@ class SettingsDialogQt(QDialog):
         self.verify_hash_check.setChecked(self.app.config.get("verify_hash", False))
         layout.addWidget(self.verify_hash_check)
 
-        hint_label = QLabel("When enabled, files are verified using MD5 hash after copying.")
+        hint_label = QLabel(
+            "When enabled, every file copied to another drive is checked with an MD5 hash before "
+            "the original is deleted. A move within one drive is a plain rename, so there is "
+            "nothing to check."
+        )
+        hint_label.setWordWrap(True)
         hint_font = QFont("Arial", 9)
         hint_font.setItalic(True)
         hint_label.setFont(hint_font)

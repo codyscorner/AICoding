@@ -108,3 +108,9 @@ Cumfy_Workflow_Editor/Test files/
 
 # Style Randomizer per-day run logs (written next to the EXE; contain local paths + prompts)
 ComfyUI_Style_Randomizer/logs/
+
+# File Rename Mover: arrow image drawn once, next to the app
+File Rename Mover/combo_arrow_*.png
+File Rename Mover/config.json
+File Rename Mover/main_templates.json
+File Rename Mover/Filemove_templates.json

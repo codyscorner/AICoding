@@ -1,6 +1,66 @@
 """Theme and styling management for File Rename Mover application (PySide6 version)"""
 
+import os
+import sys
+import tempfile
 from typing import Dict
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPolygonF
+
+
+_arrow_paths: Dict[str, str] = {}
+
+
+def _app_folder() -> str:
+    """The folder the app lives in (next to the EXE when built, the project folder otherwise)"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def make_arrow_icon(color: str, name: str = "combo_arrow") -> str:
+    """
+    Return the path (forward slashes) of a small down-pointing triangle PNG.
+
+    Qt style sheets cannot draw a triangle from CSS borders on a combo box
+    arrow (it renders as a solid rectangle), so the arrow has to be a real
+    image. It is drawn once, the first time it is needed, and kept in the app's
+    own folder like the settings are, so each dialog that opens reuses it and
+    nothing is written to the Windows temp folder. Only if the app folder
+    cannot be written to does it fall back to the temp folder.
+    Returns "" if the file cannot be written (the combo then just shows no arrow).
+    """
+    key = f"{name}_{color}"
+    cached = _arrow_paths.get(key)
+    if cached is not None and (cached == "" or os.path.exists(cached)):
+        return cached
+
+    file_name = f"{name}_{color.lstrip('#')}.png"
+    path = os.path.join(_app_folder(), file_name)
+    if not os.path.exists(path):
+        path = _draw_arrow(color, path) or _draw_arrow(color, os.path.join(tempfile.gettempdir(), f"FileRenameMover_{file_name}"))
+    path = path.replace("\\", "/") if path else ""
+    _arrow_paths[key] = path
+    return path
+
+
+def _draw_arrow(color: str, path: str) -> str:
+    """Draw the arrow to ``path``; returns the path, or "" if it could not be written"""
+    width, height = 12, 8
+    image = QImage(width, height, QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawPolygon(QPolygonF([
+        QPointF(1, 1.5), QPointF(width - 1, 1.5), QPointF(width / 2, height - 1)
+    ]))
+    painter.end()
+
+    return path if image.save(path) else ""
 
 
 class Theme:
@@ -50,6 +110,7 @@ class DarkRedTheme(Theme):
 
     def get_stylesheet(self) -> str:
         """Get QSS stylesheet for dark red theme"""
+        arrow_path = make_arrow_icon(self.colors['foreground'])
         return f"""
             /* Main Window and Widgets */
             QMainWindow, QWidget {{
@@ -137,10 +198,9 @@ class DarkRedTheme(Theme):
             }}
 
             QComboBox::down-arrow {{
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 5px solid {self.colors['foreground']};
+                image: url({arrow_path});
+                width: 12px;
+                height: 8px;
                 margin-right: 5px;
             }}
 

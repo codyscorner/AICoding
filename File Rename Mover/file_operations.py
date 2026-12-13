@@ -1,16 +1,27 @@
 """File operation classes for File Rename Mover application"""
 
+import errno
 import os
 import shutil
-import re
+import stat
 import hashlib
-from pathlib import Path
-from typing import List, Optional, Callable
-from dataclasses import dataclass
+import uuid
+from collections import Counter
+from enum import Enum
+from typing import Callable, Dict, List, Optional, Pattern, Set, Tuple
+from dataclasses import dataclass, field
 
 from sorting import FileSorter, SortBy, SortOrder
 from rename_patterns import RenamePattern, NumberingPattern
 from folder_organization import FolderOrganizer, FolderStructure
+from file_dates import copy_creation_date, read_file_datetime
+from filename_rules import INVALID_FILENAME_CHARS, RESERVED_NAMES, invalid_filename_reason
+
+# A copy to another drive is written as ~frm_<id>.partial next to its destination
+# and only given its real name once it is complete and checked. Anything with
+# this name is an unfinished copy from an interrupted run, never a real file.
+TEMP_PREFIX = "~frm_"
+TEMP_SUFFIX = ".partial"
 
 
 @dataclass
@@ -22,11 +33,163 @@ class FileOperationResult:
     error_message: Optional[str] = None
 
 
+class PlanStatus(Enum):
+    """What the plan intends for one source file"""
+    MOVE = "move"        # will be moved / renamed to new_name
+    KEEP = "keep"        # already named the way the pattern names files; left alone
+    CLASH = "clash"      # another file in the same run would get the same name
+    TAKEN = "taken"      # the name already exists in the destination
+    INVALID = "invalid"  # the pattern produced a name Windows cannot use
+    ERROR = "error"      # the file could not be worked out at all
+
+
+@dataclass
+class PlanItem:
+    """One source file and what is planned for it"""
+    source_name: str
+    source_path: str
+    status: PlanStatus
+    dest_dir: str = ""
+    new_name: str = ""
+    subfolder: str = ""
+    note: str = ""
+
+    @property
+    def shown_path(self) -> str:
+        """New name with its subfolder, as shown to the user."""
+        return os.path.join(self.subfolder, self.new_name) if self.subfolder else self.new_name
+
+
+@dataclass
+class RenamePlan:
+    """
+    Everything a run would do, worked out before any file is touched.
+
+    Preview shows it and Move and Rename carries it out, so the two can never
+    disagree.
+    """
+    source_folder: str
+    dest_folder: str
+    extension: str
+    base_name: str
+    items: List[PlanItem] = field(default_factory=list)
+    highest_existing: int = 0
+    leftover_temp_files: List[str] = field(default_factory=list)
+
+    def with_status(self, status: PlanStatus) -> List[PlanItem]:
+        return [item for item in self.items if item.status is status]
+
+    @property
+    def moves(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.MOVE)
+
+    @property
+    def kept(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.KEEP)
+
+    @property
+    def clashes(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.CLASH)
+
+    @property
+    def taken(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.TAKEN)
+
+    @property
+    def invalid(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.INVALID)
+
+    @property
+    def errors(self) -> List[PlanItem]:
+        return self.with_status(PlanStatus.ERROR)
+
+    @property
+    def blocking_reason(self) -> Optional[str]:
+        """
+        Why this plan must not be carried out at all, or None when it may run.
+
+        A name Windows cannot use, or one name wanted by several files, means
+        the pattern itself is wrong, so nothing is moved until it is fixed.
+        Files whose name is merely taken already are skipped one by one instead.
+        """
+        invalid = self.invalid
+        if invalid:
+            first = invalid[0]
+            more = f" {len(invalid) - 1} more file(s) have the same problem." if len(invalid) > 1 else ""
+            return (
+                f"{first.source_name} would be named \"{first.new_name}\", "
+                f"which Windows cannot use because {first.note}.{more}"
+            )
+
+        clashes = self.clashes
+        if clashes:
+            groups = Counter((os.path.normcase(i.dest_dir), i.new_name.lower()) for i in clashes)
+            (_folder, name_key), size = groups.most_common(1)[0]
+            example = next(i.new_name for i in clashes if i.new_name.lower() == name_key)
+            return (
+                f"{len(clashes)} files would be given a name that another file in this run "
+                f"also gets. For example, {size} files would all be named {example}."
+            )
+
+        return None
+
+
+@dataclass
+class _PlanState:
+    """Look-ups shared by every file while one plan is being built"""
+    listings: Dict[str, Set[str]] = field(default_factory=dict)            # folder -> names already on disk
+    planned: Dict[str, Dict[str, PlanItem]] = field(default_factory=dict)  # folder -> names given out in this plan
+    in_place: Dict[str, bool] = field(default_factory=dict)                # folder -> is it the source folder?
+
+
+@dataclass
+class RunOutcome:
+    """What a Move and Rename run did, for the summary shown to the user"""
+    plan: Optional[RenamePlan] = None
+    results: List[FileOperationResult] = field(default_factory=list)
+    blocked: Optional[str] = None     # nothing was moved, and why
+    stopped: Optional[str] = None     # an unexpected error ended the run early
+    cancelled: bool = False
+
+    @property
+    def found(self) -> int:
+        """Files with the chosen extension in the source folder."""
+        return len(self.plan.items) if self.plan else 0
+
+    @property
+    def moved(self) -> int:
+        return sum(1 for r in self.results if r.success)
+
+    @property
+    def kept(self) -> int:
+        """Files left alone because they already fit the pattern."""
+        return len(self.plan.kept) if self.plan else 0
+
+    @property
+    def failed(self) -> int:
+        """Files that should have been moved but were not."""
+        skipped = len(self.plan.taken) + len(self.plan.errors) if self.plan else 0
+        return sum(1 for r in self.results if not r.success) + skipped
+
+    @property
+    def first_error(self) -> Optional[str]:
+        """The first reason a file was not moved, in plain words."""
+        for r in self.results:
+            if not r.success:
+                return f"{r.source_file}: {r.error_message}"
+        if self.plan:
+            for item in self.plan.taken:
+                return f"{item.source_name}: the name {item.shown_path} already exists in the destination"
+            for item in self.plan.errors:
+                return f"{item.source_name}: {item.note}"
+        return None
+
+
 class FileValidator:
     """Validates file operations and inputs"""
 
     # Invalid characters for Windows filenames
-    INVALID_FILENAME_CHARS = r'<>:"/\|?*'
+    INVALID_FILENAME_CHARS = INVALID_FILENAME_CHARS
 
     @staticmethod
     def validate_extension(extension: str) -> str:
@@ -101,10 +264,7 @@ class FileValidator:
             raise ValueError(f"Rename pattern contains invalid characters: {', '.join(invalid_found)}")
 
         # Check for reserved Windows names
-        reserved_names = {'CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4',
-                         'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2',
-                         'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'}
-        if pattern.upper() in reserved_names:
+        if pattern.upper() in RESERVED_NAMES:
             raise ValueError(f"Rename pattern cannot be a reserved Windows name: {pattern}")
 
 
@@ -115,6 +275,9 @@ class FileScanner:
     def get_files_with_extension(folder_path: str, extension: str) -> List[str]:
         """
         Get all files in a folder with a specific extension
+
+        Only real files are returned. A sub-folder whose name happens to end in
+        the extension (``album.png``) is not a file to rename.
 
         Args:
             folder_path: Path to scan
@@ -128,11 +291,19 @@ class FileScanner:
         """
         if not extension.startswith('.'):
             extension = '.' + extension
+        wanted = extension.lower()
 
         files = []
-        for filename in os.listdir(folder_path):
-            if filename.lower().endswith(extension.lower()):
-                files.append(filename)
+        with os.scandir(folder_path) as entries:
+            for entry in entries:
+                if not entry.name.lower().endswith(wanted):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                files.append(entry.name)
 
         return files
 
@@ -163,35 +334,40 @@ class FileScanner:
         return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
     @staticmethod
-    def get_max_counter(folder_path: str, base_name: str, extension: str, padding: int = 6) -> int:
+    def find_highest_counter(
+        folder_path: str,
+        name_regex: Optional[Pattern[str]]
+    ) -> Tuple[int, List[str]]:
         """
-        Scan destination folder for existing files and find the highest counter
+        Walk a destination tree once and report what is already there
 
         Args:
-            folder_path: Folder to scan
-            base_name: Base name pattern to match
-            extension: File extension to match
-            padding: Number of digits in the counter (default 6)
+            folder_path: Folder to scan (with all its sub-folders)
+            name_regex: Regex of the names the current pattern produces, its
+                counter captured as group ``n``; None when the pattern has no counter
 
         Returns:
-            Highest counter found (0 if none found)
+            Tuple of (highest counter among the matching names, 0 if none;
+            unfinished temp files left behind by an interrupted run)
         """
-        max_counter = 0
-        # Match pattern: basename_NNNNNN.ext (where N is any digit)
-        # Use \d+ to match any number of digits for flexibility
-        pattern = rf"^{re.escape(base_name)}_(\d+){re.escape(extension)}$"
+        highest = 0
+        leftovers: List[str] = []
 
         try:
-            for root, dirs, files in os.walk(folder_path):
+            for root, _dirs, files in os.walk(folder_path):
                 for filename in files:
-                    match = re.match(pattern, filename, re.IGNORECASE)
+                    if filename.startswith(TEMP_PREFIX) and filename.endswith(TEMP_SUFFIX):
+                        leftovers.append(os.path.join(root, filename))
+                        continue
+                    if name_regex is None:
+                        continue
+                    match = name_regex.match(filename)
                     if match:
-                        counter = int(match.group(1))
-                        max_counter = max(max_counter, counter)
+                        highest = max(highest, int(match.group('n')))
         except OSError:
             pass
 
-        return max_counter
+        return highest, leftovers
 
 
 class FileRenamer:
@@ -236,12 +412,13 @@ class FileRenamer:
         self.folder_structure = folder_structure
         self.verify_hash = verify_hash
         self.base_name_folder = base_name_folder
+        self._created_warned = False  # the "date created" note is shown once per renamer
         self.sorter = FileSorter()
         self.organizer = FolderOrganizer()
 
     def _counter_scan_root(self, dest_folder: str, base_name: str) -> str:
         """
-        Folder whose tree is scanned for existing ``base_name_NNNNNN`` files.
+        Folder whose tree is scanned for files this pattern has already named.
 
         With the base-name folder option on, only ``dest/<base_name>`` is scanned so
         a large shared destination (e.g. a NAS root) is not walked in full.
@@ -269,72 +446,391 @@ class FileRenamer:
         if self.progress_callback:
             self.progress_callback(current, total, filename)
 
-    def _calculate_file_hash(self, file_path: str, chunk_size: int = 8192) -> str:
+    def _calculate_file_hash(self, file_path: str, chunk_size: int = 1024 * 1024) -> str:
         """
         Calculate MD5 hash of a file
 
         Args:
             file_path: Path to the file
-            chunk_size: Size of chunks to read (default 8KB)
+            chunk_size: Size of chunks to read (default 1 MB)
 
         Returns:
             MD5 hash as hex string
         """
-        hash_md5 = hashlib.md5()
+        hash_md5 = hashlib.md5(usedforsecurity=False)
         with open(file_path, 'rb') as f:
             for chunk in iter(lambda: f.read(chunk_size), b''):
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
 
-    def _safe_move_file(self, source_path: str, dest_path: str) -> None:
-        """
-        Safely move file using copy-verify-delete pattern.
+    # ── planning ─────────────────────────────────────────────────────────────
 
-        1. Copy file to destination (preserving metadata)
-        2. Verify destination exists and size matches
-        3. Optionally verify MD5 hash matches
-        4. Only then delete source
+    @staticmethod
+    def _same_folder(first: str, second: str) -> bool:
+        """True when both paths are the same directory (the second one exists)."""
+        try:
+            if os.path.isdir(first) and os.path.isdir(second):
+                return os.path.samefile(first, second)
+        except OSError:
+            pass
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
+    @staticmethod
+    def _names_in(folder: str, listings: Dict[str, Set[str]]) -> Set[str]:
+        """Lower-cased names already in ``folder`` (read once per plan; empty if it does not exist)."""
+        key = os.path.normcase(os.path.abspath(folder))
+        if key not in listings:
+            try:
+                with os.scandir(folder) as entries:
+                    listings[key] = {entry.name.lower() for entry in entries}
+            except OSError:
+                listings[key] = set()
+        return listings[key]
+
+    def build_plan(
+        self,
+        source_folder: str,
+        dest_folder: str,
+        extension: str,
+        base_name: str
+    ) -> RenamePlan:
+        """
+        Work out what a run would do to every file, without touching any of them
+
+        Every new name is decided here, in one pass over the whole batch:
+
+        - a file that is already named by the pattern and already sits in its
+          destination folder is left alone (re-running in place does not renumber);
+        - numbering continues after the highest number the pattern has already
+          used in the destination, and never reuses a name that is taken;
+        - a name Windows cannot use, or one name wanted by two files, is marked
+          so the run can refuse to start.
 
         Args:
-            source_path: Source file path
-            dest_path: Destination file path
+            source_folder: Source folder path
+            dest_folder: Destination folder path
+            extension: File extension to process
+            base_name: Base name for renaming files
+
+        Returns:
+            RenamePlan listing every matching source file and its fate
 
         Raises:
-            IOError: If copy verification fails
-            OSError: If file operations fail
+            ValueError: If validation fails
+            OSError: If the source folder cannot be read
         """
-        source_size = os.path.getsize(source_path)
+        self.validator.validate_folder_exists(source_folder)
+        extension = self.validator.validate_extension(extension)
+        # The Base Name is only needed when a name or a folder is built from it.
+        # A Custom Pattern that never uses it can leave the box empty; anything
+        # typed there is still checked.
+        if base_name.strip() or self.rename_pattern.uses_base_name or self.base_name_folder:
+            self.validator.validate_rename_pattern(base_name)
 
-        # Step 1: Copy file to destination (preserving metadata)
-        shutil.copy2(source_path, dest_path)
+        plan = RenamePlan(
+            source_folder=source_folder,
+            dest_folder=dest_folder,
+            extension=extension,
+            base_name=base_name
+        )
 
-        # Step 2: Verify destination exists and size matches
-        if not os.path.exists(dest_path):
-            raise IOError(f"Copy failed: destination file not created")
+        source_files = self.scanner.get_files_with_extension(source_folder, extension)
+        if not source_files:
+            return plan
 
-        dest_size = os.path.getsize(dest_path)
-        if dest_size != source_size:
-            # Clean up failed copy
+        sorted_files = self.sorter.sort_files(
+            source_folder,
+            source_files,
+            self.sort_by,
+            self.sort_order
+        )
+
+        pattern = self.rename_pattern
+        name_regex = pattern.name_regex(base_name, extension)
+
+        # Continue after the highest number this pattern has already used
+        scan_root = self._counter_scan_root(dest_folder, base_name)
+        plan.highest_existing, plan.leftover_temp_files = self.scanner.find_highest_counter(
+            scan_root,
+            name_regex if pattern.has_counter else None
+        )
+        counter = plan.highest_existing + 1
+
+        state = _PlanState()
+        for filename in sorted_files:
+            source_path = os.path.join(source_folder, filename)
             try:
-                os.remove(dest_path)
+                item, counter = self._plan_one(filename, source_path, plan, name_regex, counter, state)
+            except Exception as e:
+                # One unreadable file must never stop the rest of the batch
+                item = PlanItem(filename, source_path, PlanStatus.ERROR, note=str(e))
+            plan.items.append(item)
+
+        return plan
+
+    def _plan_one(
+        self,
+        filename: str,
+        source_path: str,
+        plan: RenamePlan,
+        name_regex: Pattern[str],
+        counter: int,
+        state: "_PlanState"
+    ) -> Tuple[PlanItem, int]:
+        """
+        Decide the fate of one source file
+
+        Returns:
+            Tuple of (plan item, counter to use for the next file)
+        """
+        pattern = self.rename_pattern
+        base_name, extension = plan.base_name, plan.extension
+        listings, planned = state.listings, state.planned
+
+        note = ""
+        if pattern.uses_file_date or self.folder_structure != FolderStructure.FLAT:
+            _date, readable = read_file_datetime(source_path)
+            if not readable:
+                note = "its date could not be read, so today's date is used"
+
+        subfolder = self._subfolder_for(source_path, base_name)
+        dest_dir = os.path.join(plan.dest_folder, subfolder) if subfolder else plan.dest_folder
+        if dest_dir not in state.in_place:
+            state.in_place[dest_dir] = self._same_folder(dest_dir, plan.source_folder)
+        in_place = state.in_place[dest_dir]
+
+        def make(status: PlanStatus, new_name: str, why: str = "") -> PlanItem:
+            return PlanItem(
+                source_name=filename,
+                source_path=source_path,
+                status=status,
+                dest_dir=dest_dir,
+                new_name=new_name,
+                subfolder=subfolder,
+                note=why or note
+            )
+
+        # Already named by this pattern and already where it belongs
+        if in_place and name_regex.match(filename):
+            return make(PlanStatus.KEEP, filename), counter
+
+        new_name = pattern.generate_filename(base_name, extension, counter, source_path)
+
+        # Last line of defence: no folder separators, no colon, nothing Windows refuses
+        reason = invalid_filename_reason(new_name)
+        if reason:
+            return make(PlanStatus.INVALID, new_name, reason), counter
+
+        on_disk = self._names_in(dest_dir, listings)
+        given_out = planned.setdefault(os.path.normcase(os.path.abspath(dest_dir)), {})
+        key = new_name.lower()
+
+        if in_place and key == filename.lower():
+            return make(PlanStatus.KEEP, filename), counter
+
+        if pattern.has_counter:
+            # Never reuse a taken name: move on to the next free number instead
+            while key in on_disk or key in given_out:
+                counter += 1
+                new_name = pattern.generate_filename(base_name, extension, counter, source_path)
+                if new_name.lower() == key:  # the counter is not changing the name
+                    return make(PlanStatus.TAKEN, new_name), counter
+                key = new_name.lower()
+            item = make(PlanStatus.MOVE, new_name)
+            given_out[key] = item
+            return item, counter + 1
+
+        if key in given_out:
+            first = given_out[key]
+            if first.status is PlanStatus.MOVE:
+                first.status = PlanStatus.CLASH
+            return make(PlanStatus.CLASH, new_name), counter
+
+        if key in on_disk:
+            return make(PlanStatus.TAKEN, new_name), counter
+
+        item = make(PlanStatus.MOVE, new_name)
+        given_out[key] = item
+        return item, counter
+
+    # ── moving ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _discard(path: str) -> None:
+        """Remove a temp file if it exists (read-only or not)."""
+        if not path:
+            return
+        try:
+            os.remove(path)
+        except PermissionError:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                os.remove(path)
             except OSError:
                 pass
-            raise IOError(f"Copy verification failed: size mismatch (source: {source_size}, dest: {dest_size})")
+        except OSError:
+            pass
 
-        # Step 3: Optionally verify hash
-        if self.verify_hash:
-            source_hash = self._calculate_file_hash(source_path)
-            dest_hash = self._calculate_file_hash(dest_path)
-            if source_hash != dest_hash:
-                # Clean up failed copy
-                try:
-                    os.remove(dest_path)
-                except OSError:
-                    pass
-                raise IOError(f"Copy verification failed: hash mismatch")
+    @staticmethod
+    def _remove_original(source_path: str) -> None:
+        """Delete the original after its copy is safely in place."""
+        try:
+            os.remove(source_path)
+        except PermissionError:
+            # A read-only original: clear the flag and try once more
+            os.chmod(source_path, stat.S_IWRITE | stat.S_IREAD)
+            os.remove(source_path)
 
-        # Step 4: Delete source only after successful verification
-        os.remove(source_path)
+    @staticmethod
+    def _try_rename(source_path: str, dest_path: str) -> bool:
+        """
+        Move a file by renaming it, which only works within one drive
+
+        Nothing is copied, so nothing can be left half-written, the file keeps
+        its "date created", and Windows refuses to replace an existing file.
+
+        Returns:
+            True when the file was renamed, False when source and destination
+            are on different drives (the caller then has to copy)
+
+        Raises:
+            OSError: For any other failure (name taken, file in use, ...)
+        """
+        try:
+            os.rename(source_path, dest_path)
+            return True
+        except OSError as e:
+            if e.errno == errno.EXDEV or getattr(e, 'winerror', None) == 17:
+                return False
+            raise
+
+    def _copy_then_delete(self, source_path: str, dest_path: str) -> None:
+        """
+        Move a file to another drive: copy, check, name it, then delete the original
+
+        The copy is written under a temporary name and only renamed to
+        ``dest_path`` once it is complete and checked, so an interrupted or
+        failed copy can never be mistaken for a finished file.
+
+        Raises:
+            IOError: If the copy does not match the original
+            OSError: If file operations fail
+        """
+        temp_path = os.path.join(
+            os.path.dirname(dest_path),
+            f"{TEMP_PREFIX}{uuid.uuid4().hex[:12]}{TEMP_SUFFIX}"
+        )
+        try:
+            source_size = os.path.getsize(source_path)
+            shutil.copy2(source_path, temp_path)
+
+            # A copy is a new file, stamped "created now". Give it the original's
+            # date back; if the drive will not take it, say so once per run.
+            if not copy_creation_date(source_path, temp_path) and os.name == 'nt' and not self._created_warned:
+                self._created_warned = True
+                self._log_status("Note: the destination would not keep each file's \"date created\"; it shows the time of the copy.")
+
+            copied_size = os.path.getsize(temp_path)
+            if copied_size != source_size:
+                raise IOError(
+                    f"Copy verification failed: size mismatch "
+                    f"(source: {source_size}, copy: {copied_size})"
+                )
+
+            if self.verify_hash:
+                if self._calculate_file_hash(source_path) != self._calculate_file_hash(temp_path):
+                    raise IOError("Copy verification failed: hash mismatch")
+
+            os.rename(temp_path, dest_path)  # refuses to replace an existing file
+        except BaseException:
+            self._discard(temp_path)
+            raise
+
+        # A complete, checked copy is in place: now the original can go
+        try:
+            self._remove_original(source_path)
+        except OSError as e:
+            # Undo, so the file is in one place only and can simply be tried again
+            self._discard(dest_path)
+            if os.path.lexists(dest_path):
+                raise OSError(
+                    f"the original could not be removed ({e}); the file is now in both folders"
+                ) from e
+            raise OSError(
+                f"the original could not be removed ({e}); it was left where it was"
+            ) from e
+
+    def _move_file(self, source_path: str, dest_path: str) -> None:
+        """Move one file to its new path without ever replacing an existing file."""
+        if os.path.lexists(dest_path):
+            raise FileExistsError(f"Destination already exists: {os.path.basename(dest_path)}")
+        if not self._try_rename(source_path, dest_path):
+            self._copy_then_delete(source_path, dest_path)
+
+    def _move_one(self, item: PlanItem) -> FileOperationResult:
+        """Carry out one planned move and report how it went."""
+        dest_path = os.path.join(item.dest_dir, item.new_name)
+        try:
+            os.makedirs(item.dest_dir, exist_ok=True)
+            self._move_file(item.source_path, dest_path)
+
+            if item.subfolder:
+                self._log_status(f"Moved: {item.source_name} → {item.shown_path}")
+            elif self._same_folder(os.path.dirname(item.source_path), item.dest_dir):
+                self._log_status(f"Renamed: {item.source_name} → {item.new_name}")
+            else:
+                self._log_status(f"Moved: {item.source_name} → {item.new_name}")
+
+            return FileOperationResult(
+                success=True,
+                source_file=item.source_name,
+                destination_file=item.new_name
+            )
+        except Exception as e:
+            self._log_status(f"Error processing {item.source_name}: {e}")
+            return FileOperationResult(
+                success=False,
+                source_file=item.source_name,
+                error_message=str(e)
+            )
+
+    def _log_plan(self, plan: RenamePlan) -> None:
+        """Tell the user what was found before anything moves."""
+        self._log_status(f"Found {len(plan.items)} files to process")
+        self._log_status(f"Sorted by {self.sort_by.value} ({self.sort_order.value})")
+
+        if self.base_name_folder:
+            self._log_status(f"Files will be placed under folder: {plan.base_name}{os.sep}")
+
+        if plan.highest_existing > 0:
+            self._log_status(
+                f"Highest number already used by this pattern in the destination: "
+                f"{plan.highest_existing}. Continuing at {plan.highest_existing + 1}"
+            )
+
+        if plan.kept:
+            self._log_status(
+                f"{len(plan.kept)} file(s) already fit the pattern and are left alone"
+            )
+
+        if plan.leftover_temp_files:
+            self._log_status(
+                f"Note: {len(plan.leftover_temp_files)} unfinished copy file(s) from an interrupted "
+                f"run are in the destination (names start with {TEMP_PREFIX} and end with "
+                f"{TEMP_SUFFIX}). They are safe to delete. First: {plan.leftover_temp_files[0]}"
+            )
+
+        for item in plan.moves:
+            if item.note:
+                self._log_status(f"Note: {item.source_name}: {item.note}")
+
+        for item in plan.taken:
+            self._log_status(
+                f"Skipped: {item.source_name} (the name {item.shown_path} already exists in the destination)"
+            )
+
+        for item in plan.errors:
+            self._log_status(f"Skipped: {item.source_name} ({item.note})")
 
     def move_and_rename(
         self,
@@ -342,10 +838,14 @@ class FileRenamer:
         dest_folder: str,
         extension: str,
         base_name: str
-    ) -> List[FileOperationResult]:
+    ) -> RunOutcome:
         """
         Move and rename files from source to destination
 
+        The whole batch is planned first (see ``build_plan``) and then carried
+        out exactly as planned. This method does not raise: whatever happens is
+        described in the returned outcome so the user can always be told.
+
         Args:
             source_folder: Source folder path
             dest_folder: Destination folder path
@@ -353,226 +853,47 @@ class FileRenamer:
             base_name: Base name for renaming files
 
         Returns:
-            List of FileOperationResult objects
-
-        Raises:
-            ValueError: If validation fails
-            OSError: If folders cannot be accessed
+            RunOutcome with the plan, the result of every move, and the reason
+            if nothing was moved or the run ended early
         """
-        # Validate inputs
-        self.validator.validate_folder_exists(source_folder)
-        extension = self.validator.validate_extension(extension)
-        self.validator.validate_rename_pattern(base_name)
-
-        # Create destination folder if it doesn't exist
-        os.makedirs(dest_folder, exist_ok=True)
-
-        # Get files to process
-        self._log_status(f"Scanning source folder for {extension} files...")
-        source_files = self.scanner.get_files_with_extension(source_folder, extension)
-
-        if not source_files:
-            self._log_status(f"No files found with extension '{extension}' in source folder")
-            return []
-
-        self._log_status(f"Found {len(source_files)} files to process")
-
-        # Sort files
-        self._log_status(f"Sorting files by {self.sort_by.value} ({self.sort_order.value})...")
-        sorted_files = self.sorter.sort_files(
-            source_folder,
-            source_files,
-            self.sort_by,
-            self.sort_order
-        )
-
-        if self.base_name_folder:
-            self._log_status(f"Files will be placed under folder: {base_name}{os.sep}")
-
-        # Get starting counter by scanning destination for existing files
-        scan_root = self._counter_scan_root(dest_folder, base_name)
-        max_existing = self.scanner.get_max_counter(scan_root, base_name, extension)
-        counter = max_existing + 1
-        if max_existing > 0:
-            self._log_status(f"Found existing files up to {base_name}_{str(max_existing).zfill(6)}{extension}, starting at {counter}")
-
-        # Process each file
-        results = []
-        total_files = len(sorted_files)
-        for index, filename in enumerate(sorted_files, 1):
-            if self.cancel_check and self.cancel_check():
-                self._log_status("Operation cancelled by user")
-                break
-
-            self._report_progress(index, total_files, filename)
-
-            result = self._process_single_file(
-                source_folder,
-                dest_folder,
-                filename,
-                base_name,
-                extension,
-                counter
-            )
-            results.append(result)
-
-            if result.success:
-                counter += 1
-
-        # Summary
-        success_count = sum(1 for r in results if r.success)
-        error_count = sum(1 for r in results if not r.success)
-        self._log_status(f"Operation completed: {success_count} files moved, {error_count} errors")
-
-        return results
-
-    def _process_single_file(
-        self,
-        source_folder: str,
-        dest_folder: str,
-        filename: str,
-        base_name: str,
-        extension: str,
-        counter: int
-    ) -> FileOperationResult:
-        """
-        Process a single file
-
-        Args:
-            source_folder: Source folder path
-            dest_folder: Destination folder path
-            filename: Name of file to process
-            base_name: Base name for renaming
-            extension: File extension
-            counter: Current counter value
-
-        Returns:
-            FileOperationResult object
-        """
-        source_path = os.path.join(source_folder, filename)
-
-        # Generate new filename using pattern
-        new_filename = self.rename_pattern.generate_filename(
-            base_name,
-            extension,
-            counter,
-            source_path
-        )
-
-        # Determine destination folder with organization
-        subfolder = self._subfolder_for(source_path, base_name)
-
-        # Create destination path
-        if subfolder:
-            final_dest_folder = self.organizer.create_folder_structure(dest_folder, subfolder)
-        else:
-            final_dest_folder = dest_folder
-
-        dest_path = os.path.join(final_dest_folder, new_filename)
-
+        outcome = RunOutcome()
         try:
-            # Check if source and destination are the same
-            if os.path.abspath(source_path) == os.path.abspath(dest_path):
-                self._log_status(f"Skipped: {filename} (already has target name)")
-                return FileOperationResult(
-                    success=True,
-                    source_file=filename,
-                    destination_file=new_filename
-                )
+            self._log_status(f"Scanning source folder for {extension} files...")
+            plan = self.build_plan(source_folder, dest_folder, extension, base_name)
+            outcome.plan = plan
 
-            # Check if destination already exists
-            if os.path.exists(dest_path):
-                error_msg = f"Destination already exists: {new_filename}"
-                self._log_status(error_msg)
-                return FileOperationResult(
-                    success=False,
-                    source_file=filename,
-                    error_message=error_msg
-                )
+            if not plan.items:
+                self._log_status(f"No files found with extension '{plan.extension}' in source folder")
+                return outcome
 
-            # Move/rename the file using safe copy-verify-delete pattern
-            self._safe_move_file(source_path, dest_path)
+            self._log_plan(plan)
 
-            # Log the operation
-            if subfolder:
-                self._log_status(f"Moved: {filename} → {subfolder}{os.sep}{new_filename}")
-            else:
-                # Check if it was a move or just a rename
-                if os.path.dirname(source_path) == final_dest_folder:
-                    self._log_status(f"Renamed: {filename} → {new_filename}")
-                else:
-                    self._log_status(f"Moved: {filename} → {new_filename}")
+            outcome.blocked = plan.blocking_reason
+            if outcome.blocked:
+                self._log_status(f"Nothing was moved. {outcome.blocked}")
+                return outcome
 
-            return FileOperationResult(
-                success=True,
-                source_file=filename,
-                destination_file=new_filename
-            )
+            moves = plan.moves
+            for index, item in enumerate(moves, 1):
+                if self.cancel_check and self.cancel_check():
+                    outcome.cancelled = True
+                    self._log_status("Operation cancelled by user")
+                    break
+
+                self._report_progress(index, len(moves), item.source_name)
+                outcome.results.append(self._move_one(item))
+
+        except ValueError as e:
+            # An input the form should have refused: nothing has been touched
+            outcome.blocked = str(e)
+            self._log_status(f"Nothing was moved. {e}")
+            return outcome
         except Exception as e:
-            error_msg = f"Error processing {filename}: {e}"
-            self._log_status(error_msg)
-            return FileOperationResult(
-                success=False,
-                source_file=filename,
-                error_message=str(e)
-            )
+            outcome.stopped = str(e)
+            self._log_status(f"Error: {e}")
 
-    def generate_preview(
-        self,
-        source_folder: str,
-        extension: str,
-        base_name: str,
-        dest_folder: Optional[str] = None
-    ) -> List[tuple[str, str]]:
-        """
-        Generate a preview of what files would be renamed to
-
-        Nothing is moved or created; this is a dry run of ``move_and_rename``.
-
-        Args:
-            source_folder: Source folder path
-            extension: File extension to process
-            base_name: Base name for renaming files
-            dest_folder: Optional destination folder to check for existing files
-
-        Returns:
-            List of (original_name, new_relative_path) tuples where the new path
-            includes the base-name folder and date subfolder when enabled
-        """
-        extension = self.validator.validate_extension(extension)
-        source_files = self.scanner.get_files_with_extension(source_folder, extension)
-
-        if not source_files:
-            return []
-
-        # Sort files using current sorting configuration
-        sorted_files = self.sorter.sort_files(
-            source_folder,
-            source_files,
-            self.sort_by,
-            self.sort_order
+        self._log_status(
+            f"Operation completed: {outcome.moved} files moved, "
+            f"{outcome.kept} already named, {outcome.failed} errors"
         )
-
-        # Get starting counter by checking destination folder for existing files
-        counter = 1
-        if dest_folder and os.path.exists(dest_folder):
-            scan_root = self._counter_scan_root(dest_folder, base_name)
-            max_existing = self.scanner.get_max_counter(scan_root, base_name, extension)
-            counter = max_existing + 1
-
-        # Generate preview using current pattern
-        preview = []
-        for filename in sorted_files:
-            source_path = os.path.join(source_folder, filename)
-            new_filename = self.rename_pattern.generate_filename(
-                base_name,
-                extension,
-                counter,
-                source_path
-            )
-            subfolder = self._subfolder_for(source_path, base_name)
-            new_path = os.path.join(subfolder, new_filename) if subfolder else new_filename
-            preview.append((filename, new_path))
-            counter += 1
-
-        return preview
+        return outcome
