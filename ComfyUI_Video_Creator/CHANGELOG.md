@@ -1,5 +1,8 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.25.0
+- **Right-click → 🎬 insert a scene tag.** The prompt editor's context menu (Undo / Cut / Copy / Paste…) now ends with a Scenes submenu listing every tag in the library with its scene count. Pick one and `{{tag}}` goes in at the caret — or, with text selected, **replaces the selection**. The selected text is not lost: it is saved as a scene of that tag (skipped if the tag already has one with the same text) and made the current scene, so the prompt still sends exactly what it did before, only now through the marker. **＋ New tag…** asks for a name, creates the tag and does the same, so a shot you just wrote becomes scene 1 of a new tag in one step. Same menu in the ⤢ Expand window
+
 ### v2.24.0
 - **Scenes loop and a multi-select walks the scene list.** With **Next scene after each video** (was *Next scene after Create*) on, every queued video takes the scene that is current at that moment and the strip steps on before the next one, so selecting 20 images with 5 scenes for `{{fighting}}` queues them as scenes 1-5, 1-5, 1-5, 1-5 (one select, one Create). A batch used to send the same scene to every selected image and step once afterwards
 - **Never stops at the end.** Once every scene has been used the ✓ marks clear and a new pass starts: *In order* goes from the last scene back to the first; *Shuffle (no repeats)* picks any scene but the one just used and again avoids repeats within the new pass. The *All scenes used* pop-up and the **↺ Reset used** button on the strip are gone (the 🎬 Scenes… dialog keeps **↺ Clear ✓ used marks** for starting a pass over by hand)

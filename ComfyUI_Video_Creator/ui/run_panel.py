@@ -26,6 +26,7 @@ from ui.prompt_history import (
     make_entry,
 )
 from scenes import ORDER_SEQUENTIAL, ORDER_SHUFFLE, SCENES_NAME, find_tags, get_library
+from ui.scene_tag_edit import SceneTagEdit
 from ui.scenes_dialog import ScenesDialog
 from ui.styles import COLORS
 from ui.widgets import ElidedLabel, FilterComboBox, NoScrollComboBox
@@ -876,8 +877,7 @@ class RunPanel(QWidget):
         """The real editor every prompt keeps — overrides, history, save to
         workflow and font size all read it. Added to the layout (hidden ones
         take no space) so a rebuild disposes of it with everything else."""
-        edit = QTextEdit()
-        edit.setAcceptRichText(False)
+        edit = SceneTagEdit(self._scenes)      # right-click → 🎬 insert a {{tag}}
         edit.setPlainText(pf.text)
         self._prompt_box.addWidget(edit)
         return edit
@@ -938,7 +938,7 @@ class RunPanel(QWidget):
         edit.setPlainText(text)
 
     def _expand_prompt(self, edit: QTextEdit, title: str):
-        dlg = PromptExpandDialog(title, edit.toPlainText(), edit.font(), self)
+        dlg = PromptExpandDialog(title, edit.toPlainText(), edit.font(), self, scenes=self._scenes)
         if dlg.exec() == PromptExpandDialog.DialogCode.Accepted:
             edit.setPlainText(dlg.text())
 
