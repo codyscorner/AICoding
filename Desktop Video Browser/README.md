@@ -17,7 +17,7 @@ Split-pane interface: a file list panel on the left shows video files from a sel
 - Click the folder path label to copy it; right-click a file for Copy Full Path / Copy File Name / Show in Explorer / Delete (with confirmation)
 - Dark gray theme with blue accents
 - Settings persistence (last folder, window geometry)
-- Packaged as a standalone Windows EXE
+- Packaged as a portable Windows app folder (small EXE plus `_internal`)
 
 ## Tech Stack
 
@@ -45,9 +45,24 @@ python app.py
 
 ## Build EXE
 
+From this folder, using the shared repo venv:
+
 ```bash
-pyinstaller --noconsole --onefile --icon=assets/icons/app.ico app.py
+..\.venv\Scripts\python.exe -m PyInstaller VideoBrowser.spec --clean --noconfirm
 ```
+
+The result is the folder `dist\VideoBrowser\`:
+
+```
+VideoBrowser.exe    small launcher plus the app's Python code
+_internal\          Python, Qt and other runtime files
+```
+
+To install or update, close the app, then copy **both** the EXE and `_internal` to the install folder. Do not mix an EXE and an `_internal` from different builds. `settings.json` lives next to the EXE and is left alone.
+
+## Recent Changes
+
+- **1.3.4**: one-folder build for much faster startup; icon-only buttons have text labels. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 

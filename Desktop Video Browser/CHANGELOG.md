@@ -1,6 +1,9 @@
 # Changelog — Desktop Video Browser
 
-## Unreleased
+## [1.3.4] — 2026-11-25
+
+### Changed
+- **Much faster startup: the app is now a one-folder build.** `VideoBrowser.exe` is small and loads its runtime files from the `_internal` folder beside it, instead of unpacking about 642 MB to the Temp folder at every launch. In testing with v1.3.3 the window appeared in about 0.6 s (one-file build: 7.2 s). `settings.json` stays next to the EXE.
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: the player's ▶ Play / ⏸ Pause, ■ Stop and ⛶ Full screen.
 
 ## [1.3.3] — 2026-10-17
