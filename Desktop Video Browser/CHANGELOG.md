@@ -1,5 +1,20 @@
 # Changelog — Desktop Video Browser
 
+## [1.4.0] — 2026-12-18
+
+### Added
+- **Info pane: the prompt, workflow settings and properties of the selected video.** A fourth pane on the right of the player, shown or hidden with the new **ⓘ Info** button in the player toolbar or the **I** key (remembered across restarts, as are the selected tab and the pane widths). Four tabs:
+  - **Prompt**: the prompt exactly as written, plus the negative prompt, under a one-line summary (seed, steps, CFG, sampler, frames @ fps, LoRA count). Videos from other tools (clipfly and the like) show their Title / Comment / Description text instead. **Copy Prompt** copies the positive prompt(s).
+  - **Settings**: the ComfyUI workflow broken down: video (size, length, frame rate, format, CRF), each sampler (seed, steps, CFG, sampler, scheduler, denoise), models (diffusion model, text encoder, VAE), LoRAs with strength, model sampling shift, input images, and a collapsed "Other node settings" group listing every remaining node input.
+  - **Properties**: file (name, folder, size, modified, created), video (container, duration, resolution and aspect ratio, codec, frame rate, approximate frame count, bitrate, HDR), audio (codec, bitrate) and every text tag in the file.
+  - **Raw**: every tag plus the full ComfyUI JSON, pretty-printed. **Copy All**, and **Save Workflow...** writes the workflow to a .json file you can drop into ComfyUI (the UI-format workflow when the video has one, otherwise the API-format prompt).
+  - Right-click any Settings/Properties row for Copy Value / Copy Setting and Value; hover a row for its full value.
+- Finds ComfyUI metadata however it was saved: the MP4 comment tag written by VHS Video Combine and Video Creator, the separate `prompt` / `workflow` keys written by ComfyUI's own Save Video node, and (by a byte scan) MKV/WebM and other containers.
+- Parsing reuses the ComfyUI Metadata Viewer's parser (copied into `core/comfy_metadata.py`), so link-following, math-expression frame counts and the "other settings" catch-all behave the same in both apps.
+
+### Notes
+- MP4/MOV tags are read from the `moov` box only (a few KB, even when it sits at the end of a large file), on a background thread, so arrowing through a folder stays smooth. Technical details come from the player itself, which already has the file open.
+
 ## [1.3.4] — 2026-11-25
 
 ### Changed

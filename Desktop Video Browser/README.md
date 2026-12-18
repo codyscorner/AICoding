@@ -12,11 +12,12 @@ Split-pane interface: a file list panel on the left shows video files from a sel
 - Browse video files in any folder
 - Sort file list by name, date modified, or size (ascending/descending), remembered across restarts
 - Click to play — video loads immediately in the right panel
+- Info pane (ⓘ Info button or I key): the video's prompt, ComfyUI workflow settings (seed, steps, sampler, models, LoRAs), file and stream properties, and the raw metadata; copy the prompt or save the workflow as .json
 - Play / Pause / Stop controls
 - Drag-and-drop folder loading
 - Click the folder path label to copy it; right-click a file for Copy Full Path / Copy File Name / Show in Explorer / Delete (with confirmation)
 - Dark gray theme with blue accents
-- Settings persistence (last folder, window geometry)
+- Settings persistence (last folder, window geometry, pane widths, Info pane on/off and tab)
 - Packaged as a portable Windows app folder (small EXE plus `_internal`)
 
 ## Tech Stack
@@ -62,6 +63,7 @@ To install or update, close the app, then copy **both** the EXE and `_internal` 
 
 ## Recent Changes
 
+- **1.4.0**: Info pane with the prompt, workflow settings, properties and raw metadata of the selected video.
 - **1.3.4**: one-folder build for much faster startup; icon-only buttons have text labels. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
@@ -69,8 +71,6 @@ To install or update, close the app, then copy **both** the EXE and `_internal` 
 Ideas not yet built:
 
 - Thumbnail previews in the file list
-- Video metadata display (duration, resolution, codec)
-- Keyboard shortcuts
 - Light theme toggle
 - Multi-folder watch list
 - Tagging system with a small SQLite index
