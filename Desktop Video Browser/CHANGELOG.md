@@ -1,5 +1,10 @@
 # Changelog — Desktop Video Browser
 
+## [1.4.1] — 2026-12-18
+
+### Changed
+- **Scroll bars are easy to see now.** They used to be a mid-gray handle on an almost identical gray track, so they nearly disappeared against the file list. The handle is now the app's blue accent (lighter on hover, full blue while dragging) on a near-black track with a thin border, and the bar is a little wider (14 px instead of 10). Applies to every scroll bar: file list, folder tree and the Info pane.
+
 ## [1.4.0] — 2026-12-18
 
 ### Added
