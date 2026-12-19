@@ -1,5 +1,10 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.25.1
+- **Fix: pods can be moved anywhere in the pod order.** Settings → RunPod's pod list was locked into card groups: ▲ on a pod could not take it past a pod with a different card (e.g. the only RTX 6000 Ada stuck at the bottom under the A100s), and a stopped pod could never go above a running one with the same card. The button silently did nothing. Now ▲▼ move any pod to any row, and the chain tries the pods in exactly that order
+- **GPU priority now sorts instead of locking.** Moving a card in the GPU priority list re-sorts the pod list by card (hand order kept within each card); after that every pod can still be moved freely. GPU priority also decides where a pod the saved order has never seen (new or rebuilt) goes: right after the last pod with the same card
+- A pod that is already running is still reused before any pod is started; it is just no longer pulled to the top of the list
+
 ### v2.25.0
 - **Right-click → 🎬 insert a scene tag.** The prompt editor's context menu (Undo / Cut / Copy / Paste…) now ends with a Scenes submenu listing every tag in the library with its scene count. Pick one and `{{tag}}` goes in at the caret — or, with text selected, **replaces the selection**. The selected text is not lost: it is saved as a scene of that tag (skipped if the tag already has one with the same text) and made the current scene, so the prompt still sends exactly what it did before, only now through the marker. **＋ New tag…** asks for a name, creates the tag and does the same, so a shot you just wrote becomes scene 1 of a new tag in one step. Same menu in the ⤢ Expand window
 

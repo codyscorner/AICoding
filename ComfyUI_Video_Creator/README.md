@@ -50,7 +50,7 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 **EXE:** `P:\Apps\AICoded\ComfyUI Video Creator\ComfyUI_Video_Creator.exe`
 
 1. ⚙ Settings (tabbed: **Server / Folders / RunPod / Prompts**) → on *Server* choose Local/RunPod and the URL and press *Test connection*; on *Folders* set Images, Workflows and Output.
-   - On *RunPod*, the pod list fills itself in when the tab opens. Put your preferred **card model** at the top of *GPU priority* — the pod list below is the order the chain will actually use, so you can read it straight off.
+   - On *RunPod*, the pod list fills itself in when the tab opens. The pod list is the order the chain uses, top to bottom: ▲▼ move any pod anywhere, whatever card it has. Moving a card in *GPU priority* sorts the pod list by card (you can still move pods freely afterwards), and a new or rebuilt pod joins the pods with the same card.
 2. Image → Video: click an image, pick a workflow, adjust the prompt/seed/length, **Create Video**.
 3. Text → Video: pick a prompt-only workflow (no image or video loader node), write the prompt — or a rough idea plus 🪄 AI Rewriter — type an output name, **Create Video**.
 4. Results appear in the Results list — double-click to play, or Open Folder.

@@ -205,17 +205,18 @@ class SettingsDialog(QDialog):
             "Refreshes with the pod list.")
         pl.addWidget(self._balance_lbl)
 
-        # GPU model outranks the per-pod order, so "all the RTX 6000s, then
-        # the A100s" keeps holding when a pod is rebuilt and its id changes.
-        pl.addWidget(self._caption("GPU priority — every pod on the first card is tried "
-                                   "before any pod on the second:"))
+        # GPU priority sorts the pod list by card when it is changed, and
+        # places new or rebuilt pods; it never locks the pod list into groups.
+        pl.addWidget(self._caption("GPU priority — moving a card here sorts the pod "
+                                   "list below by card:"))
         gpu_row = QHBoxLayout()
         self._gpu_list = QListWidget()
         self._gpu_list.setFixedHeight(72)
         self._gpu_list.setToolTip("Card models on your account, best first.\n"
-                                  "A model that is not listed sorts last — a preference "
-                                  "never excludes hardware.")
-        self._gpu_list.model().rowsMoved.connect(lambda *_: self._rebuild_pod_list())
+                                  "Moving a card re-sorts the pod list by card; after that\n"
+                                  "you can still move any pod anywhere with its own ▲▼.\n"
+                                  "New or rebuilt pods join the pods with the same card.")
+        self._gpu_list.model().rowsMoved.connect(lambda *_: self._sort_pods_by_gpu())
         gpu_row.addWidget(self._gpu_list, stretch=1)
         gpu_btns = QVBoxLayout()
         gpu_btns.setSpacing(2)
@@ -235,9 +236,9 @@ class SettingsDialog(QDialog):
         # Fixed, not minimum: QListWidget asks for 256px by default, which
         # over-commits the column and makes Qt overlap the rows below it.
         self._pod_list.setFixedHeight(196)
-        self._pod_list.setToolTip("The real chain order, GPU priority already applied.\n"
-                                  "▲▼ moves a pod within its own card group.\n"
-                                  "A running pod is used first — nothing to start or wait for.\n"
+        self._pod_list.setToolTip("The real chain order: pods are tried top to bottom.\n"
+                                  "▲▼ moves a pod anywhere in the list.\n"
+                                  "A pod that is already running is still reused before any is started.\n"
                                   "Existing pods only — never created or terminated.\n"
                                   "Double-click a pod to point the RunPod URL at it.")
         self._pod_list.itemDoubleClicked.connect(self._use_pod)
@@ -691,8 +692,8 @@ class SettingsDialog(QDialog):
     def _rebuild_pod_list(self, select_id: str | None = None):
         """Redraw the pod list as the order the chain will actually use.
 
-        The list is the preview: GPU priority is applied here exactly as
-        wake_first_available applies it, so what you see is what runs.
+        The list is the preview: resolve_order runs here exactly as
+        wake_first_available runs it, so what you see is what runs.
         """
         if not self._pods:
             return
@@ -717,7 +718,26 @@ class SettingsDialog(QDialog):
             return
         self._gpu_list.insertItem(new, self._gpu_list.takeItem(row))
         self._gpu_list.setCurrentRow(new)
-        self._rebuild_pod_list()
+        self._sort_pods_by_gpu()
+
+    def _sort_pods_by_gpu(self):
+        """Changing GPU priority is an explicit 'sort my pods by card': re-sort
+        the pod list by the new card order, keeping the hand order inside each
+        card. The pods can then be moved freely again with ▲▼."""
+        if not self._pods:
+            return
+        import runpod_api
+        current = self._pod_list.currentItem()
+        keep = current.data(Qt.ItemDataRole.UserRole) if current else None
+        order = runpod_api.sort_by_gpu(self._current_pod_order(),
+                                       list(self._pods.values()),
+                                       self._current_gpu_order())
+        self._pod_list.clear()
+        for pid in order:
+            item = QListWidgetItem(pid)
+            item.setData(Qt.ItemDataRole.UserRole, pid)
+            self._pod_list.addItem(item)
+        self._rebuild_pod_list(select_id=keep)
 
     def _test_sound(self):
         import alerts
@@ -748,36 +768,19 @@ class SettingsDialog(QDialog):
         self._pod_status.setStyleSheet(f"color: {COLORS['success']};")
 
     def _move_pod(self, delta: int):
-        """Move a pod within its own GPU group.
+        """Move a pod one row up or down — anywhere in the list.
 
-        Crossing a group boundary is not allowed: GPU priority is the outer
-        key, so a pod dragged across one would simply snap back on the next
-        redraw, which reads as a broken button.
+        No grouping is imposed: the list is the order the chain uses, so any
+        pod may sit above or below any other, whatever card it has.
         """
         row = self._pod_list.currentRow()
         new = row + delta
         if row < 0 or not (0 <= new < self._pod_list.count()):
             return
-        if self._pods:
-            gpu = self._pod_list.item(row).data(Qt.ItemDataRole.UserRole + 1)
-            if self._pod_list.item(new).data(Qt.ItemDataRole.UserRole + 1) != gpu:
-                self._pod_status.setText(
-                    f"{gpu} is a different card — reorder the GPU priority list "
-                    f"above to move a whole group.")
-                self._pod_status.setStyleSheet(f"color: {COLORS['fg_dim']};")
-                return
-
         pod_id = self._pod_list.item(row).data(Qt.ItemDataRole.UserRole)
         self._pod_list.insertItem(new, self._pod_list.takeItem(row))
         self._pod_list.setCurrentRow(new)
-        if not self._pods:
-            return
-        self._rebuild_pod_list(select_id=pod_id)
-        if self._pod_list.currentRow() != new:
-            # resolve_order put it back: a RUNNING pod leads its group, because
-            # using it costs nothing to start and nothing to wait for.
-            self._pod_status.setText("A running pod is always tried first within its group.")
-            self._pod_status.setStyleSheet(f"color: {COLORS['fg_dim']};")
+        self._rebuild_pod_list(select_id=pod_id)     # renumber the rows
 
     def _refresh_pods(self):
         """Fetch the account's pods on a thread, keeping both saved orders."""
