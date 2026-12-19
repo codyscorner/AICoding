@@ -488,41 +488,63 @@ def resolve_order(all_pods: list[dict],
                   log: Callable[[str], None] | None = None) -> list[str]:
     """Turn the two saved preferences into the actual list of pod ids to try.
 
-    GPU model is the OUTER key — "every RTX 6000 before any A100" — because a
-    pod that gets rebuilt or added later must join its card's group rather than
-    landing at the bottom of a hand-dragged list of ids. Within a group an
-    already-running pod comes first (nothing to start and nothing to wait for),
-    then the per-pod order, then anything that order has never seen.
+    The saved pod order IS the order, exactly as arranged by hand: any pod can
+    sit anywhere, whatever card it has. Card model is never forced as a group
+    and a running pod is not pulled to the top of the list. (A pod that is
+    already running is still reused before anything gets started; that
+    happens in wake_first_available and does not change this list.)
 
-    Neither list is a whitelist. An unranked GPU model sorts after every ranked
-    one and an unlisted pod after every listed one in its group, but every pod
-    on the account is always tried — a preference must never make hardware
-    invisible.
+    GPU priority only places pods the saved order has never seen (a new or
+    rebuilt pod). Each one goes right after the last listed pod with the same
+    card, or, if none has that card, before the first pod whose card ranks
+    lower. With no saved pod order at all this gives a list sorted by card.
+
+    Neither list is a whitelist: every pod on the account is always tried, so
+    a preference never hides any hardware.
     """
     log = log or (lambda _m: None)
     gpu_rank = {g: i for i, g in enumerate(gpu_order or [])}
-    pod_rank = {p: i for i, p in enumerate(pod_order or [])}
     gpu_last = len(gpu_rank)
-    pod_last = len(pod_rank)
 
-    candidates = [(i, p) for i, p in enumerate(all_pods) if p.get("id")]
-    ordered = sorted(candidates, key=lambda ip: (
-        gpu_rank.get(gpu_id(ip[1]), gpu_last),
-        0 if ip[1].get("status") == "RUNNING" else 1,
-        pod_rank.get(ip[1]["id"], pod_last),
-        ip[0],
-    ))
+    candidates = [p for p in all_pods if p.get("id")]
+    by_id = {p["id"]: p for p in candidates}
+    order = [pid for pid in dict.fromkeys(pod_order or []) if pid in by_id]
+    listed = set(order)
+
+    def rank(pid: str) -> int:
+        return gpu_rank.get(gpu_id(by_id[pid]), gpu_last)
+
+    unseen = [p["id"] for p in candidates if p["id"] not in listed]
+    unseen.sort(key=rank)                      # stable: account order breaks ties
+    for pid in unseen:
+        card = gpu_id(by_id[pid])
+        same = [i for i, other in enumerate(order) if gpu_id(by_id[other]) == card]
+        if same:
+            at = same[-1] + 1
+        else:
+            at = next((i for i, other in enumerate(order) if rank(other) > rank(pid)),
+                      len(order))
+        order.insert(at, pid)
 
     if gpu_rank:
-        unranked = {gpu_id(p) for _, p in candidates if gpu_id(p) not in gpu_rank}
+        unranked = {gpu_id(p) for p in candidates if gpu_id(p) not in gpu_rank}
         for gid in sorted(g for g in unranked if g):
-            log(f"{gid} is not in your GPU priority list — those pods go last")
-    if pod_rank:
-        extras = [p for _, p in candidates if p["id"] not in pod_rank]
-        if extras:
-            log(f"{len(extras)} pod(s) not in your saved order — trying them "
-                f"last within their GPU group")
-    return [p["id"] for _, p in ordered]
+            log(f"{gid} is not in your GPU priority list — new pods on it go last")
+    if listed and unseen:
+        log(f"{len(unseen)} pod(s) not in your saved order — placed next to "
+            f"pods with the same card")
+    return order
+
+
+def sort_by_gpu(pod_ids: list[str], all_pods: list[dict],
+                gpu_order: list[str] | None = None) -> list[str]:
+    """Re-sort a pod order by card, best card first, keeping the hand order
+    within each card. Used only when the GPU priority list itself is changed:
+    that is an explicit 'sort my pods by card' request."""
+    gpu_rank = {g: i for i, g in enumerate(gpu_order or [])}
+    by_id = {p.get("id"): p for p in all_pods if p.get("id")}
+    return sorted(pod_ids, key=lambda pid: gpu_rank.get(
+        gpu_id(by_id[pid]) if pid in by_id else "", len(gpu_rank)))
 
 
 def describe(pod: dict) -> str:
@@ -742,9 +764,9 @@ def wake_first_available(pod_ids: list[str],
     all_pods = list_pods(key)
     pods = {p.get("id"): p for p in all_pods}
 
-    # GPU model ranks above the per-pod order, so "all the RTX 6000s, then the
-    # A100s" survives a pod being rebuilt. Both lists are preferences rather
-    # than whitelists — every pod on the account still gets tried.
+    # The saved pod order is followed exactly; GPU priority only places pods
+    # that order has never seen. Both lists are preferences rather than
+    # whitelists — every pod on the account still gets tried.
     pod_ids = resolve_order(all_pods, pod_ids, gpu_order, log=log)
     if skip:
         # In use by something else (the launch chooser said so): neither
