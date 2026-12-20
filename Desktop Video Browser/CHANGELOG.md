@@ -1,5 +1,10 @@
 # Changelog — Desktop Video Browser
 
+## [1.4.3] — 2026-12-20
+
+### Changed
+- **The folder tree scrolls sideways to the folder you pick, like Explorer.** Clicking a folder, arrowing to one with the keyboard, or opening a folder from the file list now scrolls the tree left or right so that folder's arrow, icon and name are in view (it starts one indent from the left edge). A folder that already fits on screen doesn't move the view.
+
 ## [1.4.2] — 2026-12-20
 
 ### Changed
