@@ -63,6 +63,7 @@ To install or update, close the app, then copy **both** the EXE and `_internal` 
 
 ## Recent Changes
 
+- **1.4.2**: the folder tree scrolls sideways (like the Explorer tree) so deep folder names are never cut off.
 - **1.4.1**: scroll bars are now blue on a dark track, so they stand out.
 - **1.4.0**: Info pane with the prompt, workflow settings, properties and raw metadata of the selected video.
 - **1.3.4**: one-folder build for much faster startup; icon-only buttons have text labels. See [CHANGELOG.md](CHANGELOG.md).

@@ -2,6 +2,7 @@ import os
 import subprocess
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTreeView, QFileSystemModel, QMenu, QApplication,
+    QHeaderView, QAbstractItemView,
 )
 from PySide6.QtCore import Signal, QDir, Qt
 
@@ -51,6 +52,16 @@ class FolderTreePanel(QWidget):
         self.tree.setHeaderHidden(True)
         for column in (1, 2, 3):
             self.tree.hideColumn(column)
+        # Like the Explorer tree: the name column grows to fit the widest
+        # expanded folder name instead of being squeezed to the panel width
+        # (which elided deep names with "..."), and a horizontal scroll bar
+        # appears when the tree is wider than the panel.
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tree.setTextElideMode(Qt.ElideNone)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tree.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.tree.setAnimated(True)
         self.tree.clicked.connect(self._emit_for_index)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)

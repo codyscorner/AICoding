@@ -1,5 +1,10 @@
 # Changelog — Desktop Video Browser
 
+## [1.4.2] — 2026-12-20
+
+### Changed
+- **The folder tree scrolls sideways, like the Windows Explorer tree.** Deep folders used to be squeezed to the panel width and cut off with "..." (e.g. "ComfyUI_windows_porta..."). Now the tree is as wide as its widest open folder name, and a horizontal scroll bar appears at the bottom whenever that is wider than the panel. Scrolling is smooth (per pixel), not a column at a time.
+
 ## [1.4.1] — 2026-12-18
 
 ### Changed
