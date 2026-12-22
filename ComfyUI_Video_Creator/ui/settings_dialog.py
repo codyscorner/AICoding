@@ -161,33 +161,95 @@ class SettingsDialog(QDialog):
         prompt_tab.addWidget(blank_group)
 
         # ── AI Prompt Rewriter ──────────────────────────────────────────
-        rw_group = QGroupBox("AI Prompt Rewriter (local LM Studio)")
+        import llm_providers as lp
+        rw_group = QGroupBox("AI Prompt Rewriter")
         rwl = QVBoxLayout(rw_group)
-        rwl.setSpacing(10)
-        rw_note = QLabel("Turns a rough scene idea into a correctly-formatted MiniMax H3 prompt "
-                          "using any model already loaded in LM Studio - nothing is uploaded anywhere.")
+        rwl.setSpacing(8)
+        rw_note = QLabel("Turns a rough idea — or a Premise + Style — into a correctly-formatted MiniMax H3 "
+                          "prompt. Local LM Studio keeps everything on this PC; OpenRouter, Gemini and Groq "
+                          "have free models. 👁 = the model can see pictures ('Use picture').")
         rw_note.setWordWrap(True)
         rw_note.setObjectName("status_dim")
         rwl.addWidget(rw_note)
-        self._rewriter_url = self._text_row(rwl, "LM Studio URL:", config.get("rewriter_base_url", ""),
-                                            "http://127.0.0.1:1234/v1")
+
+        # what is being edited, per provider: models from the config, keys from api_keys.json
+        self._rw_models = {k: dict(v) for k, v in (config.get("rewriter_models") or {}).items()
+                           if isinstance(v, dict)}
+        self._rw_models[lp.LOCAL] = {"model": config.get("rewriter_model", "") or "",
+                                     "vision": config.get("rewriter_vision_model", "") or ""}
+        saved_keys = lp.load_keys()
+        self._rw_keys = {pid: saved_keys.get(info["key"], "") for pid, info in lp.PROVIDERS.items() if info["key"]}
+        self._rw_provider = config.get("rewriter_provider", lp.LOCAL) or lp.LOCAL
+        if self._rw_provider not in lp.PROVIDERS:
+            self._rw_provider = lp.LOCAL
+
+        prov_row = QHBoxLayout()
+        prov_row.addWidget(self._label("Provider:"))
+        self._rewriter_provider = NoScrollComboBox()
+        for pid, info in lp.PROVIDERS.items():
+            self._rewriter_provider.addItem(info["label"], pid)
+        prov_row.addWidget(self._rewriter_provider, stretch=1)
+        rwl.addLayout(prov_row)
+        self._rewriter_hint = QLabel("")
+        self._rewriter_hint.setWordWrap(True)
+        self._rewriter_hint.setObjectName("status_dim")
+        rwl.addWidget(self._rewriter_hint)
+
+        self._rw_url_row = QWidget()
+        ur = QHBoxLayout(self._rw_url_row)
+        ur.setContentsMargins(0, 0, 0, 0)
+        ur.addWidget(self._label("LM Studio URL:"))
+        self._rewriter_url = QLineEdit(config.get("rewriter_base_url", "") or "")
+        self._rewriter_url.setPlaceholderText("http://127.0.0.1:1234/v1")
+        ur.addWidget(self._rewriter_url, stretch=1)
+        rwl.addWidget(self._rw_url_row)
+
+        self._rw_key_row = QWidget()
+        kr = QHBoxLayout(self._rw_key_row)
+        kr.setContentsMargins(0, 0, 0, 0)
+        kr.addWidget(self._label("API key:"))
+        self._rewriter_key = QLineEdit()
+        self._rewriter_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._rewriter_key.setPlaceholderText("Paste the key — saved in api_keys.json next to the app, never in the settings file")
+        kr.addWidget(self._rewriter_key, stretch=1)
+        copy_keys = QPushButton("Copy Keys from Other Apps")
+        copy_keys.setObjectName("secondary_btn")
+        copy_keys.setToolTip("Take the OpenRouter / Gemini / Groq / Anthropic keys already saved in "
+                             "Prompt Enhancer and Style Randomizer (only fills keys that are blank here)")
+        copy_keys.clicked.connect(self._copy_sibling_keys)
+        kr.addWidget(copy_keys)
+        rwl.addWidget(self._rw_key_row)
+
         model_row = QHBoxLayout()
         model_row.addWidget(self._label("Model:"))
         self._rewriter_model = NoScrollComboBox()
         self._rewriter_model.setEditable(True)
-        saved_model = config.get("rewriter_model", "")
-        if saved_model:
-            self._rewriter_model.addItem(saved_model)
+        self._rewriter_model.setToolTip("Used for text-only requests (and for pictures too when "
+                                        "Vision model is blank). You can type any model id.")
         model_row.addWidget(self._rewriter_model, stretch=1)
-        fetch_btn = QPushButton("Fetch models")
+        fetch_btn = QPushButton("Fetch Models")
         fetch_btn.setObjectName("secondary_btn")
         fetch_btn.clicked.connect(self._fetch_rewriter_models)
         model_row.addWidget(fetch_btn)
         rwl.addLayout(model_row)
+        vis_row = QHBoxLayout()
+        vis_row.addWidget(self._label("Vision model:"))
+        self._rewriter_vision = NoScrollComboBox()
+        self._rewriter_vision.setEditable(True)
+        self._rewriter_vision.lineEdit().setPlaceholderText("(blank = use the Model above)")
+        self._rewriter_vision.setToolTip(
+            "Used instead of the Model above whenever 'Use picture' sends the selected image "
+            "along — it has to be able to see pictures (👁 in the list after Fetch Models). "
+            "Leave blank if the Model above can already see images.")
+        vis_row.addWidget(self._rewriter_vision, stretch=1)
+        rwl.addLayout(vis_row)
         self._rewriter_status = QLabel("")
         self._rewriter_status.setWordWrap(True)
         self._rewriter_status.setObjectName("status_dim")
         rwl.addWidget(self._rewriter_status)
+        self._rewriter_provider.setCurrentIndex(self._rewriter_provider.findData(self._rw_provider))
+        self._show_rw_provider(self._rw_provider)
+        self._rewriter_provider.currentIndexChanged.connect(self._on_rw_provider_changed)
         prompt_tab.addWidget(rw_group)
 
         # ── RunPod pod control ───────────────────────────────────────────
@@ -544,30 +606,103 @@ class SettingsDialog(QDialog):
         if path:
             edit.setText(path)
 
+    # ── AI Prompt Rewriter: provider switching ──────────────────────────
+    VISION_MARK = "  👁"
+
+    @classmethod
+    def _model_id(cls, text: str) -> str:
+        return (text or "").split(cls.VISION_MARK)[0].strip()
+
+    def _stash_rw_provider(self):
+        """Keep what is on screen for the provider being left."""
+        pid = self._rw_provider
+        self._rw_models[pid] = {"model": self._model_id(self._rewriter_model.currentText()),
+                                "vision": self._model_id(self._rewriter_vision.currentText())}
+        if pid in self._rw_keys:
+            self._rw_keys[pid] = self._rewriter_key.text().strip()
+
+    def _show_rw_provider(self, pid: str):
+        import llm_providers as lp
+        self._rw_provider = pid
+        info = lp.PROVIDERS[pid]
+        self._rewriter_hint.setText(info["hint"])
+        self._rw_url_row.setVisible(pid == lp.LOCAL)
+        self._rw_key_row.setVisible(pid != lp.LOCAL)
+        self._rewriter_key.setText(self._rw_keys.get(pid, ""))
+        pair = self._rw_models.get(pid) or {}
+        for combo, val in ((self._rewriter_model, pair.get("model", "")),
+                           (self._rewriter_vision, pair.get("vision", ""))):
+            combo.clear()
+            if combo is self._rewriter_vision:
+                combo.addItem("")
+            if val:
+                combo.addItem(val)
+            combo.setCurrentText(val)
+        self._rewriter_status.setText("")
+
+    def _on_rw_provider_changed(self, _idx: int):
+        self._stash_rw_provider()
+        self._show_rw_provider(self._rewriter_provider.currentData())
+
+    def _copy_sibling_keys(self):
+        import llm_providers as lp
+        self._stash_rw_provider()
+        found, sources = lp.keys_from_siblings()
+        filled = []
+        for pid, info in lp.PROVIDERS.items():
+            v = found.get(info["key"], "")
+            if v and not self._rw_keys.get(pid):
+                self._rw_keys[pid] = v
+                filled.append(info["label"])
+        self._rewriter_key.setText(self._rw_keys.get(self._rw_provider, ""))
+        if filled:
+            self._rewriter_status.setText(f"Copied {', '.join(filled)} from {', '.join(sources)} "
+                                          "— saved when you press Save.")
+            self._rewriter_status.setStyleSheet(f"color: {COLORS['success']};")
+        else:
+            self._rewriter_status.setText("No new keys found in Prompt Enhancer or Style Randomizer.")
+            self._rewriter_status.setStyleSheet("")
+
     def _fetch_rewriter_models(self):
-        import prompt_rewriter as pr
+        import llm_providers as lp
+        pid = self._rw_provider
         url = self._rewriter_url.text().strip()
-        if not url:
+        if pid == lp.LOCAL and not url:
             self._rewriter_status.setText("Enter the LM Studio URL first.")
             return
-        self._rewriter_status.setText(f"Fetching models from {url} …")
+        self._rewriter_status.setText(f"Fetching models from {lp.PROVIDERS[pid]['label']} …")
+        self._rewriter_status.setStyleSheet("")
         self._rewriter_status.repaint()
         try:
-            models = pr.list_models(url)
-        except pr.RewriterError as e:
+            models = lp.list_models(pid, api_key=self._rewriter_key.text().strip(), base_url=url)
+        except lp.LLMError as e:
             self._rewriter_status.setText(str(e))
             self._rewriter_status.setStyleSheet(f"color: {COLORS['error']};")
             return
-        current = self._rewriter_model.currentText().strip()
-        self._rewriter_model.clear()
-        self._rewriter_model.addItems(models)
-        if current:
-            idx = self._rewriter_model.findText(current)
-            if idx >= 0:
-                self._rewriter_model.setCurrentIndex(idx)
-            else:
-                self._rewriter_model.setEditText(current)
-        self._rewriter_status.setText(f"Found {len(models)} model(s).")
+        if not models:
+            self._rewriter_status.setText("The provider returned no models.")
+            return
+
+        def shown(mid, vision):
+            return mid + (self.VISION_MARK if vision else "")
+
+        def refill(combo, items, blank):
+            current = self._model_id(combo.currentText())
+            combo.clear()
+            if blank:
+                combo.addItem("")
+            for mid, label, vision in items:
+                combo.addItem(shown(mid, vision))
+                combo.setItemData(combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
+            match = next((shown(m, v) for m, _l, v in items if m == current), current)
+            combo.setCurrentText(match)
+
+        refill(self._rewriter_model, models, False)
+        seeing = [m for m in models if m[2] is not False]
+        refill(self._rewriter_vision, seeing, True)
+        n_vis = sum(1 for m in models if m[2])
+        self._rewriter_status.setText(
+            f"Found {len(models)} model(s)" + (f", {n_vis} can see pictures (👁)." if n_vis else "."))
         self._rewriter_status.setStyleSheet(f"color: {COLORS['success']};")
 
     # ── Model check & sync ──────────────────────────────────────────────
@@ -964,8 +1099,18 @@ class SettingsDialog(QDialog):
         c.set("prompt_font_size", int(self._font_spin.value()))
         c.set("image_blank_template", self._blank_image.currentData() or "")
         c.set("text_blank_template", self._blank_text.currentData() or "")
+        import llm_providers as lp
+        self._stash_rw_provider()
+        c.set("rewriter_provider", self._rw_provider)
         c.set("rewriter_base_url", self._rewriter_url.text().strip())
-        c.set("rewriter_model", self._rewriter_model.currentText().strip())
+        local = self._rw_models.get(lp.LOCAL) or {}
+        c.set("rewriter_model", local.get("model", ""))
+        c.set("rewriter_vision_model", local.get("vision", ""))
+        c.set("rewriter_models", {k: v for k, v in self._rw_models.items() if k != lp.LOCAL})
+        try:
+            lp.save_keys({lp.PROVIDERS[pid]["key"]: v for pid, v in self._rw_keys.items()})
+        except OSError as e:
+            QMessageBox.warning(self, "Keys not saved", f"Couldn't write {lp.KEY_FILE_NAME}: {e}")
         c.set("runpod_gpu_order", self._current_gpu_order())
         c.set("runpod_pod_order", self._current_pod_order())
         c.set("runpod_spend_limit", float(self._spend_limit.value()))

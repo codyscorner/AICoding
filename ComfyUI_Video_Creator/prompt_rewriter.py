@@ -70,6 +70,87 @@ class RewriterError(Exception):
     pass
 
 
+# ── Vision: the selected picture goes along with the request ──────────────
+# LM Studio takes OpenAI-style multi-part user content for vision models. The
+# picture is shrunk first: a full-size PNG would cost thousands of image tokens
+# on top of the guide-embedded system prompt for no gain in what the model sees.
+IMAGE_MAX_SIDE = 1024
+
+VISION_NOTE = (
+    "picture_1: the attached image IS <Picture 1>. Study it closely before writing. "
+    "Identify every character or creature in it by what is visible: what they are, "
+    "their clothing, colours and props, and where each stands (left, right, centre, "
+    "foreground, background). Note the setting, time of day, weather, lighting and "
+    "framing. Refer to each character by those visible features and positions, keep "
+    "their look exactly as in the picture, and keep the environment from <Picture 1>. "
+    "Do not invent extra characters unless the premise asks for someone to enter."
+)
+
+VISION_HINT = (
+    "\n\nThe picture was attached to this request, so the model has to be a vision "
+    "model (marked 👁 after Fetch Models). Pick one as the Vision model in "
+    "Settings → AI Prompt Rewriter, or untick 'Use picture'."
+)
+
+
+def image_data_url(path, max_side: int = IMAGE_MAX_SIDE) -> str:
+    """The picture as a JPEG data: URL, longest side at most max_side px.
+    QImage (not QPixmap) so it is safe to call from a worker thread."""
+    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+    from PyQt6.QtGui import QImage
+    import base64
+
+    img = QImage(str(path))
+    if img.isNull():
+        raise RewriterError(f"Couldn't read the picture: {path}")
+    if max(img.width(), img.height()) > max_side:
+        img = img.scaled(max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    if img.hasAlphaChannel():                  # JPEG has no alpha; flatten on black
+        img = img.convertToFormat(QImage.Format.Format_RGB888)
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "JPEG", 90)
+    buf.close()
+    return "data:image/jpeg;base64," + base64.b64encode(bytes(data)).decode("ascii")
+
+
+# ── Premise + Style: write a whole scene from a one-line idea ─────────────
+DEFAULT_STYLES = [
+    "Live-action cinematic, photoreal, natural lighting",
+    "Hollywood action movie, handheld camera, fast cuts, impact sounds",
+    "Slapstick comedy, exaggerated reactions, bouncy timing",
+    "3D animated feature film, soft lighting, expressive characters",
+    "Anime, cel-shaded, dynamic speed lines, dramatic close-ups",
+    "Claymation stop-motion, handmade textures",
+    "Horror, dark moody lighting, slow creeping tension",
+    "Handheld documentary, natural ambient sound",
+    "Music video, rhythmic cuts, colourful stage lights",
+    "Retro 1980s VHS look, film grain, synth music",
+]
+
+
+def story_prompt(premise: str, style: str) -> str:
+    """The 'original_prompt' the rewriter gets for a premise + style request."""
+    premise = (premise or "").strip()
+    if not premise:
+        raise RewriterError("Type a premise first, e.g. 'they get into a fight'.")
+    lines = [f"Premise: {premise}"]
+    style = (style or "").strip()
+    if style:
+        lines.append(f"Style: {style}")
+    lines.append(
+        "This is only a premise. Turn it into a complete, vivid scene for the whole duration: "
+        "invent the concrete action beats in order, what each character does and how they "
+        "react, camera moves and shot changes, spoken lines where they fit, and the sound. "
+        + ("Everything — performance, camera, pacing, lighting and sound — follows the style. "
+           if style else "")
+        + "Build it on what is actually in the picture when a picture is attached."
+    )
+    return "\n".join(lines)
+
+
 def _answer_only(text: str) -> str:
     if THINK_CLOSE in text:
         text = text.rsplit(THINK_CLOSE, 1)[-1]
@@ -183,7 +264,9 @@ def user_prompt(mode: str, prompt: str, resolution: str, duration: float, refere
 
 
 def build_messages(mode: str, prompt: str, resolution: str, duration: float,
-                    references: str = "") -> list[dict[str, str]]:
+                    references: str = "", image_url: str = "") -> list[dict]:
+    if image_url and mode == REF_MODE and not (references or "").strip():
+        references = "Picture 1: the attached image (study it for the subjects and the setting)"
     if mode == REF_MODE and not (references or "").strip():
         raise RewriterError(
             "Ref2VA describes how the target video reuses reference assets, so it needs to "
@@ -191,9 +274,17 @@ def build_messages(mode: str, prompt: str, resolution: str, duration: float,
             "Picture 1: young woman, long dark hair, blue cardigan, seated by a window"
         )
     guide = GUIDE_REF if mode == REF_MODE else GUIDE_BASE
+    text = user_prompt(mode, prompt, resolution, duration, references)
+    if image_url:
+        content = [
+            {"type": "text", "text": VISION_NOTE + "\n" + text},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
+    else:
+        content = text
     return [
         {"role": "system", "content": system_prompt(guide, mode, duration)},
-        {"role": "user", "content": user_prompt(mode, prompt, resolution, duration, references)},
+        {"role": "user", "content": content},
     ]
 
 
@@ -210,42 +301,29 @@ def list_models(base_url: str) -> list[str]:
     return sorted(m.get("id", "") for m in data.get("data", []) if m.get("id"))
 
 
-def rewrite(base_url: str, model: str, mode: str, prompt: str, resolution: str,
-            duration: float, references: str = "") -> str:
-    if not (base_url or "").strip():
-        raise RewriterError("Set the LM Studio URL in Settings first.")
-    if not (model or "").strip():
-        raise RewriterError("Pick a model in Settings first.")
-    messages = build_messages(mode, prompt, resolution, duration, references)
-    url = base_url.strip().rstrip("/") + "/chat/completions"
-    # Generous budget: a "thinking" model can spend most of it on reasoning
-    # before ever writing the actual six-field answer.
-    payload = {"model": model, "messages": messages, "temperature": 0.7, "max_tokens": 4000}
+def rewrite(target: dict, mode: str, prompt: str, resolution: str, duration: float,
+            references: str = "", image_path=None) -> str:
+    """target: {"provider", "model", "base_url" (LM Studio), "api_key" (cloud)}.
+    image_path: attach this picture as <Picture 1> (needs a vision model)."""
+    import llm_providers as lp
+
+    provider = target.get("provider") or lp.LOCAL
+    model = (target.get("model") or "").strip()
+    if not model:
+        raise RewriterError("Pick a model in Settings → AI Prompt Rewriter first.")
+    image_url = image_data_url(image_path) if image_path else ""
+    messages = build_messages(mode, prompt, resolution, duration, references, image_url)
     try:
-        r = requests.post(url, json=payload, timeout=TIMEOUT)
-    except requests.exceptions.Timeout as e:
-        raise RewriterError(
-            f"LM Studio didn't finish within {TIMEOUT}s — a big or slow model can take a "
-            "while on a long prompt. It may still be working; check LM Studio's own window, "
-            "or try a smaller/faster model."
-        ) from e
-    except requests.RequestException as e:
-        raise RewriterError(f"Can't reach LM Studio at {base_url} ({type(e).__name__}). Is it running?") from e
-    if r.status_code >= 400:
-        try:
-            detail = r.json().get("error", {})
-            detail = detail.get("message", detail) if isinstance(detail, dict) else detail
-        except ValueError:
-            detail = r.text[:300]
-        raise RewriterError(f"LM Studio rejected the request ({r.status_code}): {detail}")
-    try:
-        data = r.json()
-        message = data["choices"][0]["message"]
-        text = message.get("content") or ""
-        reasoning = message.get("reasoning_content") or ""
-        finish_reason = data["choices"][0].get("finish_reason", "")
-    except (ValueError, KeyError, IndexError) as e:
-        raise RewriterError(f"LM Studio's response didn't have the expected shape: {e}") from e
+        # Generous budget: a "thinking" model can spend most of it on reasoning
+        # before ever writing the actual answer.
+        text, reasoning, finish_reason = lp.chat(
+            provider, model, messages, api_key=target.get("api_key", ""),
+            base_url=target.get("base_url", ""), timeout=TIMEOUT, max_tokens=4000, temperature=0.7)
+    except lp.LLMError as e:
+        msg = str(e)
+        if image_url and "too many requests" not in msg:
+            msg += VISION_HINT
+        raise RewriterError(msg) from e
     text = _answer_only(text)
     if not text:
         if reasoning and finish_reason == "length":
@@ -254,5 +332,5 @@ def rewrite(base_url: str, model: str, mode: str, prompt: str, resolution: str,
                 "thinking and never wrote the actual prompt. Pick a non-reasoning model "
                 "in Settings, or try again (some models settle down on a retry)."
             )
-        raise RewriterError("LM Studio returned an empty rewrite.")
+        raise RewriterError(f"'{model}' returned an empty answer.")
     return text

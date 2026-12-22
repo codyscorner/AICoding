@@ -31,6 +31,7 @@ This is a **separate app from the ComfyUI Workflow Chain Automator**. It shares 
 - Live step progress over the ComfyUI websocket (polling fallback), Cancel that interrupts the server, built-in video player, run log
 
 - **↻ Lists / F5** — rescans every list from disk and the server (workflow dropdowns on all tabs, LoRAs from folder and server, Image folder, Library) so a file renamed while the app runs shows under its new name; a selected LoRA the list no longer has is flagged red until you pick its new name
+- **🪄 AI Rewriter: Premise + Style** — on MiniMax H3 workflows, type a one-line premise (*they get into a fight*) and pick a style; 🎬 Write Prompt writes the full H3 prompt, looking at the selected picture (👁 Use picture) so it describes who is actually in it. With several images selected, **Fresh prompt per image** makes Create write and queue a separate prompt for each. Runs on local **LM Studio** or a cloud provider — **OpenRouter** (free models), **Gemini**, **Groq**, **Anthropic** — chosen in Settings; keys live in `api_keys.json`
 - **Prompt history you curate** — every run is recorded with the prompt, LoRAs, seed, steps and length it used, in `<workflow>.prompt_history.json` beside the workflow (the same sidecar the Chain Automator writes). The 📜 History window has four tabs — **★ Favorites / Recent / All / Archived** — with a multi-select (Ctrl/Shift-click, Ctrl+A) then **Archive (N)** to move many entries to Archived at once, **Unarchive** there to bring them back; Delete works on the selection too. **Nothing is ever removed from the file** unless you press Delete. **Favorites live in their own file**, `<workflow>.prompt_favorites.json`: starring copies the prompt + settings there, so deleting or archiving history never loses a favorite. Favorites are per template (the workflow JSON), with an *All templates* view across the lot. Row previews skip the boilerplate preamble a template's runs all share, so the preview shows what actually differs between runs
 
 ## Requirements
@@ -118,6 +119,7 @@ Builds a **one-folder** app with the repo `.venv` and deploys `ComfyUI_Video_Cre
 | `workflow_tools.py` | Load/validate API workflows, detect input/prompt/seed/length/output nodes, patch them |
 | `comfy_client.py` | Upload, queue, websocket/poll wait, history, download, interrupt |
 | `run_worker.py` | Background thread for one run: feed source → queue → wait → download |
+| `prompt_rewriter.py` / `llm_providers.py` | MiniMax H3 prompt writing (guide-embedded system prompt, Premise + Style, picture as a data URL) and the LM Studio / OpenRouter / Gemini / Groq / Anthropic calls + model lists |
 | `remote_cleanup.py` | Delete a downloaded result from the RunPod volume over S3 (size-verified, opt-in) |
 | `media_tools.py` | ffmpeg discovery, thumbnails, probe |
 | `workflow_folders.py` | Per-workflow Library folders + the one-time plan/move that sorts loose videos into them (no Qt) |

@@ -70,18 +70,48 @@ class _LoraFetchThread(QThread):
             self.done.emit([], f"{type(e).__name__}: {e}")
 
 
+NOT_CONFIGURED = "Pick a provider and model in Settings → AI Prompt Rewriter first."
+
+
+def rewriter_target(cfg, use_image: bool, lp) -> dict:
+    """The AI Rewriter's provider + model from the settings. LM Studio keeps
+    its original rewriter_model / rewriter_vision_model keys; each cloud
+    provider has its own pair under rewriter_models, so switching provider
+    in Settings never leaves a model name from another service behind."""
+    provider = cfg.get("rewriter_provider", lp.LOCAL) or lp.LOCAL
+    if provider not in lp.PROVIDERS:
+        provider = lp.LOCAL
+    if provider == lp.LOCAL:
+        model = (cfg.get("rewriter_model", "") or "").strip()
+        vision = (cfg.get("rewriter_vision_model", "") or "").strip()
+    else:
+        pair = (cfg.get("rewriter_models") or {}).get(provider) or {}
+        model = (pair.get("model") or "").strip()
+        vision = (pair.get("vision") or "").strip()
+    if use_image and vision:
+        model = vision
+    return {
+        "provider": provider,
+        "label": lp.PROVIDERS[provider]["label"],
+        "model": model,
+        "base_url": (cfg.get("rewriter_base_url", "") or "").strip(),
+        "api_key": lp.api_key(provider),
+    }
+
+
 class _RewriteThread(QThread):
     done = pyqtSignal(str, str)   # rewritten text, error
 
-    def __init__(self, base_url: str, model: str, mode: str, prompt: str,
-                 resolution: str, duration: float, references: str):
+    def __init__(self, target: dict, mode: str, prompt: str,
+                 resolution: str, duration: float, references: str, image_path=None):
         super().__init__()
-        self._args = (base_url, model, mode, prompt, resolution, duration, references)
+        self._args = (target, mode, prompt, resolution, duration, references)
+        self._image = image_path
 
     def run(self):
         import prompt_rewriter as pr
         try:
-            text = pr.rewrite(*self._args)
+            text = pr.rewrite(*self._args, image_path=self._image)
             self.done.emit(text, "")
         except pr.RewriterError as e:
             self.done.emit("", str(e))
@@ -89,19 +119,58 @@ class _RewriteThread(QThread):
             self.done.emit("", f"{type(e).__name__}: {e}")
 
 
-class _LMStudioCheckThread(QThread):
-    done = pyqtSignal(bool, str)   # reachable, error
+class _StoryBatchThread(QThread):
+    """Writes one prompt per selected image (same premise + style), one at a
+    time, handing each back as soon as it is ready so that image can be
+    queued — the first video can render while the next prompt is written."""
+    one = pyqtSignal(int, str, str)      # index into sources, prompt text, error
 
-    def __init__(self, base_url: str):
+    def __init__(self, sources: list, target: dict, mode: str, prompt: str,
+                 resolution: str, duration: float, references: str, use_image: bool):
         super().__init__()
-        self._base_url = base_url
+        self._sources = list(sources)
+        self._args = (target, mode, prompt, resolution, duration, references)
+        self._use_image = use_image
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
 
     def run(self):
         import prompt_rewriter as pr
+        for i, src in enumerate(self._sources):
+            if self._stop:
+                return
+            try:
+                text = pr.rewrite(*self._args, image_path=src if self._use_image else None)
+                self.one.emit(i, text, "")
+            except pr.RewriterError as e:
+                self.one.emit(i, "", str(e))
+                return                   # the same error would repeat for every image
+            except Exception as e:  # noqa: BLE001
+                self.one.emit(i, "", f"{type(e).__name__}: {e}")
+                return
+
+
+class _LMStudioCheckThread(QThread):
+    """Is the rewriter's provider usable? LM Studio: is the server up.
+    Cloud: is there a key (no request — free tiers count every call)."""
+    done = pyqtSignal(bool, str)   # reachable, error
+
+    def __init__(self, target: dict):
+        super().__init__()
+        self._target = target
+
+    def run(self):
+        import llm_providers as lp
+        t = self._target
         try:
-            pr.list_models(self._base_url)
+            if t["provider"] == lp.LOCAL:
+                lp.list_models(lp.LOCAL, base_url=t["base_url"])
+            elif not t["api_key"]:
+                raise lp.LLMError(f"No {lp.PROVIDERS[t['provider']]['label']} API key yet.")
             self.done.emit(True, "")
-        except pr.RewriterError as e:
+        except lp.LLMError as e:
             self.done.emit(False, str(e))
         except Exception as e:  # noqa: BLE001
             self.done.emit(False, f"{type(e).__name__}: {e}")
@@ -157,6 +226,9 @@ class RunPanel(QWidget):
         self._lora_folder_info = ""
         self._lora_server_info = ""
         self._rewrite_thread: _RewriteThread | None = None
+        self._story_thread: _RewriteThread | None = None
+        self._story_batch: _StoryBatchThread | None = None
+        self._story_batch_sources: list[Path] = []
         self._lm_check_thread: _LMStudioCheckThread | None = None
         self._run_started = 0.0
         # progress bookkeeping
@@ -247,6 +319,7 @@ class RunPanel(QWidget):
         rewrite_row.addWidget(self._rewrite_btn)
         pg.addLayout(rewrite_row)
         self._rewriter_chk.setVisible(False)
+        self._build_story_rows(pg)
 
         # Scenes: one row per {{tag}} found in the prompt (◀ scene ▶), then the
         # options row and a one-line preview of the prompt as it will be sent.
@@ -808,6 +881,9 @@ class RunPanel(QWidget):
         mode = self._analysis.minimax_mode if self._analysis is not None else None
         self._rewrite_btn.setVisible(checked and mode is not None)
         self._rewriter_ref.setVisible(checked and mode == "Ref2VA")
+        self._story_widget.setVisible(checked and mode is not None)
+        self._story_image_chk.setVisible(self.kind == "image" and mode not in (None, "T2VA"))
+        self._story_per_image_chk.setVisible(self.kind == "image")
         if checked and mode is not None:
             self.refresh_rewriter_status()
 
@@ -816,22 +892,30 @@ class RunPanel(QWidget):
         Never a hard requirement to use the app - just off until it's reachable."""
         if not self._rewrite_btn.isVisible():
             return
-        base_url = self._cfg.get("rewriter_base_url", "").strip()
-        model = self._cfg.get("rewriter_model", "").strip()
-        if not base_url or not model:
-            self._rewrite_btn.setEnabled(False)
-            self._rewrite_btn.setToolTip("Set the LM Studio URL and pick a model in Settings → AI Prompt Rewriter first.")
+        target = self._llm_target(False)
+        if not target["model"] or (target["provider"] == "lmstudio" and not target["base_url"]):
+            for b in (self._rewrite_btn, self._story_btn):
+                b.setEnabled(False)
+                b.setToolTip(NOT_CONFIGURED)
             return
-        self._rewrite_btn.setEnabled(False)
-        self._rewrite_btn.setToolTip(f"Checking {base_url} …")
-        self._lm_check_thread = _LMStudioCheckThread(base_url)
+        for b in (self._rewrite_btn, self._story_btn):
+            b.setEnabled(False)
+            b.setToolTip(f"Checking {target['label']} …")
+        self._lm_check_thread = _LMStudioCheckThread(target)
         self._lm_check_thread.done.connect(self._on_lm_check_done)
         self._lm_check_thread.start()
 
     def _on_lm_check_done(self, reachable: bool, error: str):
+        if self._story_batch is not None:
+            return
+        target = self._llm_target(False)
         self._rewrite_btn.setEnabled(reachable)
-        self._rewrite_btn.setToolTip(
-            "" if reachable else f"LM Studio isn't reachable — the app works fine without it.\n{error}")
+        self._story_btn.setEnabled(reachable)
+        tip = (f"Uses {target['label']} · {target['model']}" if reachable
+               else f"{target['label']} isn't usable right now — the app works fine without it.\n{error}")
+        self._rewrite_btn.setToolTip(tip)
+        self._story_btn.setToolTip(tip if not reachable else
+                                   "Write the prompt from the premise and style into the prompt box, for review\n" + tip)
 
     def _first_positive_edit(self) -> QTextEdit | None:
         for pf, edit in self._prompt_edits:
@@ -850,18 +934,16 @@ class RunPanel(QWidget):
         if not rough:
             QMessageBox.information(self, "Nothing to rewrite", "Type a rough scene idea in the prompt box first.")
             return
-        base_url = self._cfg.get("rewriter_base_url", "")
-        model = self._cfg.get("rewriter_model", "")
-        if not base_url.strip() or not model.strip():
-            QMessageBox.warning(self, "Not configured",
-                                 "Set the LM Studio URL and pick a model in Settings → AI Prompt Rewriter first.")
+        use_image = self._use_picture()
+        target = self._llm_target(use_image)
+        if not target["model"]:
+            QMessageBox.warning(self, "Not configured", NOT_CONFIGURED)
             return
-        duration = float(self._length_spin.value()) if self._analysis.length_field is not None else 10.0
-        resolution = self._analysis.aspect_ratio
-        references = self._rewriter_ref.text().strip()
+        duration, resolution, references = self._llm_shape()
         self._rewrite_btn.setEnabled(False)
         self._rewrite_btn.setText("Rewriting…")
-        self._rewrite_thread = _RewriteThread(base_url, model, mode, rough, resolution, duration, references)
+        self._rewrite_thread = _RewriteThread(target, mode, rough, resolution, duration, references,
+                                              image_path=self._source if use_image else None)
         self._rewrite_thread.done.connect(lambda text, err, edit=edit: self._on_rewrite_done(edit, text, err))
         self._rewrite_thread.start()
 
@@ -872,6 +954,248 @@ class RunPanel(QWidget):
             QMessageBox.warning(self, "Rewrite failed", error)
             return
         edit.setPlainText(text)
+
+    # ------------------------------------------------------------------ #
+    # Premise + Style story writer (part of the AI Rewriter)
+    # ------------------------------------------------------------------ #
+
+    def _build_story_rows(self, pg):
+        """Premise (what happens) + Style (how it looks and plays), shown
+        under the AI Rewriter tick. 🎬 Write Prompt fills the prompt box for
+        review; with several images selected, Create can write a fresh one
+        per image instead (Fresh prompt per image)."""
+        self._story_widget = QWidget()
+        sl = QVBoxLayout(self._story_widget)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(3)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(6)
+        r1.addWidget(QLabel("Premise:"))
+        self._premise_edit = QLineEdit(self._cfg.get("story_premise", "") or "")
+        self._premise_edit.setPlaceholderText("What happens, e.g. they get into a fist fight in the snow")
+        self._premise_edit.setToolTip(
+            "A one-line idea. The model turns it into a full scene (action beats, camera, "
+            "dialogue, sound) built on what is in the selected picture.")
+        self._premise_edit.textChanged.connect(lambda t: self._cfg.set("story_premise", t))
+        self._premise_edit.returnPressed.connect(self._on_story_clicked)
+        r1.addWidget(self._premise_edit, stretch=3)
+        r1.addWidget(QLabel("Style:"))
+        self._style_combo = NoScrollComboBox()
+        self._style_combo.setEditable(True)
+        self._style_combo.setMinimumWidth(240)
+        self._style_combo.setToolTip(
+            "Pick a style or type your own. A style you type is added to this list the "
+            "first time you write a prompt with it.")
+        self._style_combo.lineEdit().setPlaceholderText("(no style — let the model choose)")
+        self._fill_styles(self._cfg.get("story_style", "") or "")
+        self._style_combo.currentTextChanged.connect(lambda t: self._cfg.set("story_style", t))
+        r1.addWidget(self._style_combo, stretch=2)
+        sl.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(10)
+        self._story_image_chk = QCheckBox("👁 Use picture")
+        self._story_image_chk.setChecked(bool(self._cfg.get("story_use_image", True)))
+        self._story_image_chk.setToolTip(
+            "Send the selected picture along, so the model sees who is in it and where. "
+            "Needs a vision model in LM Studio (Settings → AI Prompt Rewriter → Vision model).")
+        self._story_image_chk.toggled.connect(lambda v: self._cfg.set("story_use_image", bool(v)))
+        r2.addWidget(self._story_image_chk)
+        self._story_per_image_chk = QCheckBox("Fresh prompt per image")
+        self._story_per_image_chk.setChecked(bool(self._cfg.get("story_per_image", True)))
+        self._story_per_image_chk.setToolTip(
+            "With several images selected, Create writes a new prompt from the premise for "
+            "EACH image and queues it as soon as its prompt is ready.\n"
+            "Off: every image is queued with the prompt in the box, as usual.")
+        self._story_per_image_chk.toggled.connect(lambda v: self._cfg.set("story_per_image", bool(v)))
+        r2.addWidget(self._story_per_image_chk)
+        r2.addStretch()
+        remove = QPushButton("Remove Style")
+        remove.setObjectName("small_btn")
+        remove.setToolTip("Take the style shown from the list")
+        remove.clicked.connect(self._remove_style)
+        r2.addWidget(remove)
+        self._story_btn = QPushButton("🎬 Write Prompt")
+        self._story_btn.setObjectName("secondary_btn")
+        self._story_btn.setToolTip("Write the prompt from the premise and style into the prompt box, for review")
+        self._story_btn.clicked.connect(self._on_story_clicked)
+        r2.addWidget(self._story_btn)
+        sl.addLayout(r2)
+
+        pg.addWidget(self._story_widget)
+        self._story_widget.setVisible(False)
+
+    def _styles(self) -> list[str]:
+        import prompt_rewriter as pr
+        saved = self._cfg.get("story_styles")
+        return list(pr.DEFAULT_STYLES if saved is None else saved)
+
+    def _fill_styles(self, current: str):
+        self._style_combo.blockSignals(True)
+        self._style_combo.clear()
+        self._style_combo.addItems(self._styles())
+        self._style_combo.setCurrentText(current)
+        self._style_combo.blockSignals(False)
+
+    def _remember_style(self, style: str):
+        styles = self._styles()
+        if style and style not in styles:
+            styles.insert(0, style)
+            self._cfg.set("story_styles", styles)
+            self._fill_styles(style)
+
+    def _remove_style(self):
+        style = self._style_combo.currentText().strip()
+        styles = self._styles()
+        if style not in styles:
+            self._style_combo.setCurrentText("")
+            return
+        styles.remove(style)
+        self._cfg.set("story_styles", styles)
+        self._fill_styles("")
+        self._cfg.set("story_style", "")
+
+    def _use_picture(self) -> bool:
+        mode = self._analysis.minimax_mode if self._analysis is not None else None
+        return (self.kind == "image" and mode not in (None, "T2VA")
+                and self._story_image_chk.isChecked() and self._source is not None)
+
+    def _llm_target(self, use_image: bool) -> dict:
+        """Where the rewriter sends its request — the Vision model when a picture goes along."""
+        import llm_providers as lp
+        return rewriter_target(self._cfg, use_image, lp)
+
+    def _llm_shape(self) -> tuple[float, str, str]:
+        """(duration, aspect ratio, Ref2VA reference text) for the rewriter."""
+        duration = float(self._length_spin.value()) if self._analysis.length_field is not None else 10.0
+        return duration, self._analysis.aspect_ratio, self._rewriter_ref.text().strip()
+
+    def _story_inputs(self) -> tuple[str, str, str] | None:
+        """(mode, original_prompt, style) for a premise request, or None after
+        telling the user what is missing."""
+        import prompt_rewriter as pr
+        mode = self._analysis.minimax_mode if self._analysis is not None else None
+        if mode is None or self._first_positive_edit() is None:
+            return None
+        style = self._style_combo.currentText().strip()
+        try:
+            prompt = pr.story_prompt(self._premise_edit.text(), style)
+        except pr.RewriterError as e:
+            QMessageBox.information(self, "No premise", str(e))
+            self._premise_edit.setFocus()
+            return None
+        if not self._llm_target(self._use_picture())["model"]:
+            QMessageBox.warning(self, "Not configured", NOT_CONFIGURED)
+            return None
+        return mode, prompt, style
+
+    def _on_story_clicked(self):
+        if self._story_batch is not None:              # the button reads "■ Stop Writing" then
+            self._story_batch.stop()
+            self._story_btn.setEnabled(False)
+            self._story_btn.setText("Stopping after this one…")
+            return
+        if self._story_thread is not None and self._story_thread.isRunning():
+            return
+        got = self._story_inputs()
+        if got is None:
+            return
+        mode, prompt, style = got
+        self._remember_style(style)
+        use_image = self._use_picture()
+        target = self._llm_target(use_image)
+        duration, resolution, references = self._llm_shape()
+        edit = self._first_positive_edit()
+        self._story_btn.setEnabled(False)
+        self._story_btn.setText("Writing…")
+        self.append_log(f"Writing a prompt from the premise with {target['label']} · {target['model']}"
+                        + (f", looking at {self._source.name}" if use_image else "") + " …")
+        self._story_thread = _RewriteThread(target, mode, prompt, resolution, duration, references,
+                                            image_path=self._source if use_image else None)
+        self._story_thread.done.connect(lambda text, err, edit=edit: self._on_story_done(edit, text, err))
+        self._story_thread.start()
+
+    def _on_story_done(self, edit: QTextEdit, text: str, error: str):
+        self._story_btn.setEnabled(True)
+        self._story_btn.setText("🎬 Write Prompt")
+        if error:
+            self.append_log("Prompt writing failed")
+            QMessageBox.warning(self, "Couldn't write the prompt", error)
+            return
+        try:
+            edit.setPlainText(text)
+        except RuntimeError:                           # the workflow was switched meanwhile
+            return
+        self.append_log("Prompt written — review it, then Create")
+
+    # Several images + Fresh prompt per image: write, then queue, one by one.
+
+    def _wants_story_batch(self, sources: list) -> bool:
+        return (self.kind == "image" and len(sources) > 1
+                and self._rewriter_chk.isChecked() and self._story_widget.isVisibleTo(self)
+                and self._story_per_image_chk.isChecked()
+                and bool(self._premise_edit.text().strip()))
+
+    def _start_story_batch(self, sources: list):
+        got = self._story_inputs()
+        if got is None:
+            return
+        mode, prompt, style = got
+        self._remember_style(style)
+        use_image = self._use_picture()
+        target = self._llm_target(use_image)
+        duration, resolution, references = self._llm_shape()
+        self._story_batch_sources = list(sources)
+        self._story_batch_workflow = self._workflow_path
+        self._story_batch_queued = 0
+        self._story_batch = _StoryBatchThread(sources, target, mode, prompt, resolution,
+                                              duration, references, use_image)
+        self._story_batch.one.connect(self._on_story_batch_one)
+        self._story_batch.finished.connect(self._on_story_batch_finished)
+        n = len(sources)
+        self._run_btn.setText(f"Writing prompt 1/{n}…")
+        self._update_run_enabled()
+        self._rewrite_btn.setEnabled(False)
+        self._story_btn.setEnabled(True)
+        self._story_btn.setText("■ Stop Writing")
+        self.append_log(f"Writing {n} prompts from the premise with {target['label']} · {target['model']} — each image is queued "
+                        "as soon as its own prompt is ready")
+        self._story_batch.start()
+
+    def _on_story_batch_one(self, i: int, text: str, error: str):
+        sources = self._story_batch_sources
+        src = sources[i]
+        n = len(sources)
+        if error:
+            self.append_log(f"Prompt for {src.name} failed — stopped writing ({i} of {n} queued)")
+            QMessageBox.warning(self, "Prompt writing stopped", f"{src.name}:\n{error}")
+            return
+        edit = self._first_positive_edit()
+        if self._workflow_path != self._story_batch_workflow or edit is None:
+            # A different workflow was picked meanwhile: its prompt box isn't
+            # the one these prompts were written for. Stop rather than guess.
+            if self._story_batch is not None:
+                self._story_batch.stop()
+            self.append_log(f"Workflow changed — stopped writing prompts ({self._story_batch_queued} of {n} queued)")
+            return
+        edit.setPlainText(text)
+        if self._queue_one(src):
+            self._story_batch_queued += 1
+            self.append_log(f"Queued {src.name} with its own prompt ({i + 1}/{n})")
+        if i + 1 < n:
+            self._run_btn.setText(f"Writing prompt {i + 2}/{n}…")
+
+    def _on_story_batch_finished(self):
+        n = len(self._story_batch_sources)
+        self.append_log(f"Prompt writing done — queued {self._story_batch_queued} of {n} selected images")
+        self._story_batch = None
+        self._story_btn.setEnabled(True)
+        self._story_btn.setText("🎬 Write Prompt")
+        self._rewrite_btn.setEnabled(True)
+        k = len(self._sources)
+        self._run_btn.setText(f"▶  Create {k} Videos" if k > 1 else "▶  Create Video")
+        self._update_run_enabled()
 
     def _hidden_editor(self, pf) -> QTextEdit:
         """The real editor every prompt keeps — overrides, history, save to
@@ -1517,15 +1841,15 @@ class RunPanel(QWidget):
         if n > 1:
             names = ", ".join(p.name for p in self._sources[:4]) + (", …" if n > 4 else "")
             self._source_lbl.setText(f"Selected: {n} images — {names}   (one run each, in this order)")
-            self._run_btn.setText(f"▶  Create {n} Videos")
-        else:
-            self._run_btn.setText("▶  Create Video")
+        if self._story_batch is None:          # else it reads "Writing prompt i/n…"
+            self._run_btn.setText(f"▶  Create {n} Videos" if n > 1 else "▶  Create Video")
 
     def set_source(self, path: Path | None):
         # A single source set directly (Reuse Settings) must not leave an
         # older multi-selection behind for Create to queue.
         self._sources = [path] if path is not None else []
-        self._run_btn.setText("▶  Create Video")
+        if self._story_batch is None:
+            self._run_btn.setText("▶  Create Video")
         self._source = path
         if path is None:
             self._source_lbl.setText("No image selected")
@@ -1551,6 +1875,8 @@ class RunPanel(QWidget):
             ok = self._source is not None
         if ok and self.kind == "image":
             ok = self._analysis.accepts_image
+        if self._story_batch is not None:      # still writing per-image prompts
+            ok = False
         self._run_btn.setEnabled(bool(ok))
 
     def queue_from_shortcut(self):
@@ -1573,6 +1899,11 @@ class RunPanel(QWidget):
                 + "\n\nAdd scenes with 🎬 Scenes…, or take the marker out of the prompt.")
             return
         sources = self._sources if len(self._sources) > 1 else [self._source]
+        if self._wants_story_batch(sources):
+            # AI Rewriter premise + "Fresh prompt per image": each image gets
+            # its own prompt written (looking at that image), then is queued.
+            self._start_story_batch(sources)
+            return
         # With "Next scene after each video" on, every queued video takes the
         # scene that is current *at that moment* and the library then steps on,
         # so a multi-select walks the scene list (and loops back to the start
