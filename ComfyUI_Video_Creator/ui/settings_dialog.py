@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 from config import ConfigManager
 from file_ops import browse_start
 from ui.styles import COLORS
-from ui.widgets import NoScrollComboBox
+from ui.widgets import FilterComboBox, NoScrollComboBox
 from workflow_tools import list_workflows
 
 
@@ -222,11 +222,15 @@ class SettingsDialog(QDialog):
 
         model_row = QHBoxLayout()
         model_row.addWidget(self._label("Model:"))
-        self._rewriter_model = NoScrollComboBox()
-        self._rewriter_model.setEditable(True)
+        self._rewriter_model = FilterComboBox(strict=False, placeholder="Type any part of a model name to filter…")
         self._rewriter_model.setToolTip("Used for text-only requests (and for pictures too when "
-                                        "Vision model is blank). You can type any model id.")
+                                        "Vision model is blank). Type to filter, or type any model id.")
         model_row.addWidget(self._rewriter_model, stretch=1)
+        self._rw_free_only = QCheckBox("Free models only")
+        self._rw_free_only.setChecked(bool(config.get("openrouter_free_only", False)))
+        self._rw_free_only.setToolTip("List only OpenRouter's :free models (no credit used, but rate limited)")
+        self._rw_free_only.toggled.connect(lambda _v: self._fetch_rewriter_models())
+        model_row.addWidget(self._rw_free_only)
         fetch_btn = QPushButton("Fetch Models")
         fetch_btn.setObjectName("secondary_btn")
         fetch_btn.clicked.connect(self._fetch_rewriter_models)
@@ -234,15 +238,19 @@ class SettingsDialog(QDialog):
         rwl.addLayout(model_row)
         vis_row = QHBoxLayout()
         vis_row.addWidget(self._label("Vision model:"))
-        self._rewriter_vision = NoScrollComboBox()
-        self._rewriter_vision.setEditable(True)
-        self._rewriter_vision.lineEdit().setPlaceholderText("(blank = use the Model above)")
+        self._rewriter_vision = FilterComboBox(strict=False, placeholder="(blank = use the Model above)")
         self._rewriter_vision.setToolTip(
             "Used instead of the Model above whenever 'Use picture' sends the selected image "
             "along — it has to be able to see pictures (👁 in the list after Fetch Models). "
             "Leave blank if the Model above can already see images.")
         vis_row.addWidget(self._rewriter_vision, stretch=1)
         rwl.addLayout(vis_row)
+        self._rewriter_cost = QLabel("")
+        self._rewriter_cost.setWordWrap(True)
+        self._rewriter_cost.setObjectName("status_dim")
+        rwl.addWidget(self._rewriter_cost)
+        self._rewriter_model.currentTextChanged.connect(lambda _t: self._update_rw_cost())
+        self._rewriter_vision.currentTextChanged.connect(lambda _t: self._update_rw_cost())
         self._rewriter_status = QLabel("")
         self._rewriter_status.setWordWrap(True)
         self._rewriter_status.setObjectName("status_dim")
@@ -608,10 +616,29 @@ class SettingsDialog(QDialog):
 
     # ── AI Prompt Rewriter: provider switching ──────────────────────────
     VISION_MARK = "  👁"
+    PRICE_SEP = "  · "
 
-    @classmethod
-    def _model_id(cls, text: str) -> str:
-        return (text or "").split(cls.VISION_MARK)[0].strip()
+    @staticmethod
+    def _model_id(text: str) -> str:
+        # list entries read "<id>  👁  · <price>"; model ids never hold two spaces
+        return (text or "").split("  ")[0].strip()
+
+    def _update_rw_cost(self):
+        """OpenRouter only: what one prompt costs with the chosen models."""
+        import llm_providers as lp
+        if self._rw_provider != "openrouter":
+            self._rewriter_cost.setText("")
+            return
+        text_id = self._model_id(self._rewriter_model.currentText())
+        vis_id = self._model_id(self._rewriter_vision.currentText()) or text_id
+        parts = []
+        for label, mid, img in (("text only", text_id, False), ("with the picture", vis_id, True)):
+            cost = lp.estimate_cost(mid, img) if mid else None
+            if cost is not None:
+                parts.append(f"{label} ≈ {'free' if cost == 0 else f'${cost:.4f}'}")
+        self._rewriter_cost.setText(
+            ("Cost per prompt: " + ",  ".join(parts) + "  (estimate; the H3 guide makes each request ~5-6k tokens)")
+            if parts else "Fetch Models to see prices.")
 
     def _stash_rw_provider(self):
         """Keep what is on screen for the provider being left."""
@@ -628,6 +655,7 @@ class SettingsDialog(QDialog):
         self._rewriter_hint.setText(info["hint"])
         self._rw_url_row.setVisible(pid == lp.LOCAL)
         self._rw_key_row.setVisible(pid != lp.LOCAL)
+        self._rw_free_only.setVisible(pid == "openrouter")
         self._rewriter_key.setText(self._rw_keys.get(pid, ""))
         pair = self._rw_models.get(pid) or {}
         for combo, val in ((self._rewriter_model, pair.get("model", "")),
@@ -639,6 +667,7 @@ class SettingsDialog(QDialog):
                 combo.addItem(val)
             combo.setCurrentText(val)
         self._rewriter_status.setText("")
+        self._update_rw_cost()
 
     def _on_rw_provider_changed(self, _idx: int):
         self._stash_rw_provider()
@@ -648,20 +677,31 @@ class SettingsDialog(QDialog):
         import llm_providers as lp
         self._stash_rw_provider()
         found, sources = lp.keys_from_siblings()
-        filled = []
+        filled, dead = [], []
         for pid, info in lp.PROVIDERS.items():
             v = found.get(info["key"], "")
-            if v and not self._rw_keys.get(pid):
-                self._rw_keys[pid] = v
-                filled.append(info["label"])
+            if not v or self._rw_keys.get(pid):
+                continue
+            if pid == "openrouter":            # the one we can check for free: is it still a live key?
+                try:
+                    lp.openrouter_credits(v)
+                except lp.LLMError:
+                    dead.append(info["label"])
+                    continue
+            self._rw_keys[pid] = v
+            filled.append(info["label"])
         self._rewriter_key.setText(self._rw_keys.get(self._rw_provider, ""))
+        lines = []
         if filled:
-            self._rewriter_status.setText(f"Copied {', '.join(filled)} from {', '.join(sources)} "
-                                          "— saved when you press Save.")
-            self._rewriter_status.setStyleSheet(f"color: {COLORS['success']};")
-        else:
-            self._rewriter_status.setText("No new keys found in Prompt Enhancer or Style Randomizer.")
-            self._rewriter_status.setStyleSheet("")
+            lines.append(f"Copied {', '.join(filled)} from {', '.join(sources)} — saved when you press Save.")
+        if dead:
+            lines.append(f"Skipped the {', '.join(dead)} key in the other apps: it is no longer valid "
+                         "(rejected by the provider). Paste your current key instead.")
+        if not lines:
+            lines.append("No new keys found in Prompt Enhancer or Style Randomizer.")
+        self._rewriter_status.setText("\n".join(lines))
+        self._rewriter_status.setStyleSheet(
+            f"color: {COLORS['success'] if filled and not dead else COLORS['error'] if dead else COLORS['fg_secondary']};")
 
     def _fetch_rewriter_models(self):
         import llm_providers as lp
@@ -674,7 +714,8 @@ class SettingsDialog(QDialog):
         self._rewriter_status.setStyleSheet("")
         self._rewriter_status.repaint()
         try:
-            models = lp.list_models(pid, api_key=self._rewriter_key.text().strip(), base_url=url)
+            models = lp.list_models(pid, api_key=self._rewriter_key.text().strip(), base_url=url,
+                                    free_only=self._rw_free_only.isChecked())
         except lp.LLMError as e:
             self._rewriter_status.setText(str(e))
             self._rewriter_status.setStyleSheet(f"color: {COLORS['error']};")
@@ -684,7 +725,8 @@ class SettingsDialog(QDialog):
             return
 
         def shown(mid, vision):
-            return mid + (self.VISION_MARK if vision else "")
+            price = lp.price_text(mid)
+            return mid + (self.VISION_MARK if vision else "") + (self.PRICE_SEP + price if price else "")
 
         def refill(combo, items, blank):
             current = self._model_id(combo.currentText())
@@ -701,9 +743,17 @@ class SettingsDialog(QDialog):
         seeing = [m for m in models if m[2] is not False]
         refill(self._rewriter_vision, seeing, True)
         n_vis = sum(1 for m in models if m[2])
-        self._rewriter_status.setText(
-            f"Found {len(models)} model(s)" + (f", {n_vis} can see pictures (👁)." if n_vis else "."))
+        msg = f"Found {len(models)} model(s)" + (f", {n_vis} can see pictures (👁)." if n_vis else ".")
+        key = self._rewriter_key.text().strip()
+        if pid == "openrouter" and key:
+            try:
+                bought, used = lp.openrouter_credits(key)
+                msg += f"   Credit left: ${bought - used:.2f} (of ${bought:.2f} bought)."
+            except lp.LLMError as e:
+                msg += f"   (Couldn't read the credit: {e})"
+        self._rewriter_status.setText(msg)
         self._rewriter_status.setStyleSheet(f"color: {COLORS['success']};")
+        self._update_rw_cost()
 
     # ── Model check & sync ──────────────────────────────────────────────
 
@@ -1102,6 +1152,7 @@ class SettingsDialog(QDialog):
         import llm_providers as lp
         self._stash_rw_provider()
         c.set("rewriter_provider", self._rw_provider)
+        c.set("openrouter_free_only", self._rw_free_only.isChecked())
         c.set("rewriter_base_url", self._rewriter_url.text().strip())
         local = self._rw_models.get(lp.LOCAL) or {}
         c.set("rewriter_model", local.get("model", ""))

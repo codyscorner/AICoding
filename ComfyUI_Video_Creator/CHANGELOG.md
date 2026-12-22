@@ -1,5 +1,12 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.26.1
+- **OpenRouter lists paid models too, with prices.** Fetch Models now lists every OpenRouter text model (about 370), each with 👁 if it can see pictures and its price, e.g. `google/gemini-3.5-flash  👁  · $1.50 / $9.00 per M tokens`; paid ones use the account's credit. **Free models only** brings back the :free list. `:batch` variants (batch API only) and music/image generators are left out
+- **Type to filter** in the Model and Vision model boxes (any part of the name, e.g. `gemini flash`)
+- **Cost per prompt** under the model boxes, text-only and with the picture (each request carries the ~16k-character H3 guide, so ~5-6k tokens in, ~1k out): about $0.02 a prompt with Gemini 3.5 Flash
+- **Credit left** on the account is shown after Fetch Models
+- **Copy Keys from Other Apps checks an OpenRouter key before copying it.** The key saved in Prompt Enhancer and Style Randomizer is rejected by OpenRouter (401 "User not found"), so it is skipped with a note to paste the current key. A rejected key anywhere now says it was probably deleted or is from another account; a 402 says the credit has run out
+
 ### v2.26.0
 - **Premise + Style → a full prompt, looking at the picture.** Ticking 🪄 AI Rewriter now also shows a **Premise** line (what happens, e.g. *they get into a fist fight in the snow*) and a **Style** box, plus **🎬 Write Prompt**, which writes the whole MiniMax H3 prompt (action beats, camera, dialogue, sound) into the prompt box for review. With **👁 Use picture** on, the selected image goes along, so the model sees who is in it and where (Santa on the left, the green creature on the right) and writes about them instead of guessing. The picture is shrunk to 1024 px JPEG before sending
 - **Style presets you can grow.** Ten built-in styles (live-action cinematic, action movie, slapstick, 3D animated, anime, claymation, horror, documentary, music video, 1980s VHS); a style you type is added to the top of the list the first time you use it; **Remove Style** takes one out. Premise, style and both ticks are remembered

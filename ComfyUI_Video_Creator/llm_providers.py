@@ -44,11 +44,12 @@ PROVIDERS = {
         "hint": "Runs on this PC with whatever LM Studio has — free, nothing leaves the machine.",
     },
     "openrouter": {
-        "label": "OpenRouter (free models)",
+        "label": "OpenRouter",
         "key": "openrouter_api_key",
-        "hint": "openrouter.ai/keys — only models tagged :free are listed. Free models allow "
-                "about 20 requests a minute and 50 a day (1000 a day once the account has "
-                "bought $10 of credit).",
+        "hint": "openrouter.ai/keys — every model is listed with its price; paid ones use the "
+                "account's credit (shown after Fetch Models). Tick 'Free models only' for just "
+                "the :free ones (about 20 requests a minute; 50 a day, or 1000 once the account "
+                "has bought $10 of credit).",
     },
     "gemini": {
         "label": "Google Gemini",
@@ -130,7 +131,15 @@ def _raise_for(resp: requests.Response, provider: str):
     if resp.status_code == 429:
         raise LLMError(
             f"{PROVIDERS[provider]['label']} says: too many requests (429). {detail}\n\n"
-            "Free models are rate limited — wait a minute, or pick another model.")
+            "Free (:free) models are rate limited — wait a minute, or pick another model. "
+            "On OpenRouter a 402 / 'insufficient credits' means the account needs topping up.")
+    if resp.status_code == 402:
+        raise LLMError(f"{PROVIDERS[provider]['label']}: not enough credit (402). {detail}\n\n"
+                       "Top up at openrouter.ai/credits, or pick a :free model.")
+    if resp.status_code == 401:
+        raise LLMError(f"{PROVIDERS[provider]['label']} doesn't accept this API key (401: {detail}). "
+                       "It was probably deleted or belongs to another account — make a new one and paste it "
+                       "in Settings → AI Prompt Rewriter.")
     if resp.status_code in (401, 403):
         raise LLMError(f"{PROVIDERS[provider]['label']} refused the API key ({resp.status_code}): {detail}")
     raise LLMError(f"{PROVIDERS[provider]['label']} rejected the request ({resp.status_code}): {detail}")
@@ -295,21 +304,72 @@ def _lmstudio_models(base_url: str) -> list[tuple[str, str, bool | None]]:
     return sorted((m["id"], m["id"], None) for m in data.get("data", []) if m.get("id"))
 
 
-def _openrouter_models(key: str) -> list[tuple[str, str, bool | None]]:
+# OpenRouter prices from the last model fetch: id -> ($ per input token, $ per output token)
+PRICES: dict[str, tuple[float, float]] = {}
+
+# Rough size of one rewriter request: the guide-embedded system prompt (~16k
+# characters for I2VA) + the premise/instructions, a 1024 px picture, and a
+# full six-field answer. Only used for the cost estimate shown in Settings.
+EST_IN_TOKENS = 5200
+EST_IMAGE_TOKENS = 1100
+EST_OUT_TOKENS = 1000
+
+
+def _price(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def price_text(model_id: str) -> str:
+    if model_id not in PRICES:
+        return ""
+    i, o = PRICES[model_id]
+    if i == 0 and o == 0:
+        return "free"
+    return f"${i * 1e6:.2f} / ${o * 1e6:.2f} per M tokens"
+
+
+def estimate_cost(model_id: str, with_image: bool) -> float | None:
+    """Dollars for one prompt with this model, or None when the price is unknown."""
+    if model_id not in PRICES:
+        return None
+    i, o = PRICES[model_id]
+    tokens_in = EST_IN_TOKENS + (EST_IMAGE_TOKENS if with_image else 0)
+    return tokens_in * i + EST_OUT_TOKENS * o
+
+
+def _openrouter_models(key: str, free_only: bool = False) -> list[tuple[str, str, bool | None]]:
     headers = {"Authorization": f"Bearer {key}"} if key.strip() else {}
     data = _get(OPENROUTER_MODELS_URL, "openrouter", headers=headers)
     out = []
     for m in data.get("data", []):
         mid = m.get("id", "")
+        if not mid or mid.endswith(":batch"):
+            continue                       # batch-API variants can't answer a chat request
         pricing = m.get("pricing") or {}
-        if not (mid.endswith(":free") or (pricing.get("prompt") == "0" and pricing.get("completion") == "0")):
+        p_in, p_out = _price(pricing.get("prompt")), _price(pricing.get("completion"))
+        if p_in < 0 or p_out < 0:
+            continue                       # "-1" = variable/router pricing
+        is_free = mid.endswith(":free") or (p_in == 0 and p_out == 0)
+        if free_only and not is_free:
             continue
         arch = m.get("architecture") or {}
         if set(arch.get("output_modalities") or ["text"]) != {"text"}:
             continue                       # music / image generators (Lyria …), not writers
+        PRICES[mid] = (p_in, p_out)
         mods = arch.get("input_modalities") or []
-        out.append((mid, m.get("name", mid), "image" in mods))
+        name = m.get("name", mid)
+        out.append((mid, f"{name} — {price_text(mid)}", "image" in mods))
     return sorted(out)
+
+
+def openrouter_credits(key: str) -> tuple[float, float]:
+    """(credit bought, credit used) in dollars for the account behind the key."""
+    data = _get("https://openrouter.ai/api/v1/credits", "openrouter",
+                headers={"Authorization": f"Bearer {key}"}).get("data") or {}
+    return _price(data.get("total_credits")), _price(data.get("total_usage"))
 
 
 def _gemini_models(key: str):
@@ -340,11 +400,12 @@ def _anthropic_models(key: str):
     return [(m["id"], m.get("display_name", m["id"]), True) for m in data.get("data", [])]
 
 
-def list_models(provider: str, *, api_key: str = "", base_url: str = "") -> list[tuple[str, str, bool | None]]:
+def list_models(provider: str, *, api_key: str = "", base_url: str = "",
+                free_only: bool = False) -> list[tuple[str, str, bool | None]]:
     if provider == LOCAL:
         return _lmstudio_models(base_url)
     if provider == "openrouter":
-        return _openrouter_models(api_key)          # the free list needs no key
+        return _openrouter_models(api_key, free_only)   # the list itself needs no key
     if not api_key.strip():
         raise LLMError(f"No {PROVIDERS[provider]['label']} API key — add it first.")
     if provider == "gemini":

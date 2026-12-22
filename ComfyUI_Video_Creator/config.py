@@ -89,6 +89,7 @@ class ConfigManager:
         # lmstudio | openrouter | gemini | groq | anthropic (keys live in api_keys.json)
         "rewriter_provider": "lmstudio",
         "rewriter_models": {},                 # cloud provider -> {"model", "vision"}
+        "openrouter_free_only": False,         # list paid models too (with prices)
         # used instead of rewriter_model when the picture is attached ("" = same model)
         "rewriter_vision_model": "",
         # Premise + Style story writer (AI Rewriter); story_styles [] = the built-in presets
