@@ -94,6 +94,20 @@ class RunRequest:
         return "  |  ".join(bits)
 
 
+class ServerProbe(QThread):
+    """Asks one URL whether ComfyUI is there, off the GUI thread. Read `up`
+    once `finished` fires."""
+
+    def __init__(self, url: str, attempts: int = 1):
+        super().__init__()
+        self.url = url
+        self.up = False
+        self._attempts = attempts
+
+    def run(self):
+        self.up = bool(self.url) and ComfyClient(self.url).alive(self._attempts)
+
+
 class RunWorker(QThread):
     log = pyqtSignal(str)
     plan = pyqtSignal(int, int)          # total sampler steps, post-sampler phases
@@ -101,6 +115,7 @@ class RunWorker(QThread):
     phase = pyqtSignal(str)              # a post-sampler phase started
     finished_ok = pyqtSignal(list, dict) # list[str] of local output paths, timing (see run_timing)
     failed = pyqtSignal(str)
+    server_lost = pyqtSignal(str)        # nothing answered before the prompt was accepted; safe to run again
 
     def __init__(self, config: dict, req: RunRequest):
         super().__init__()
@@ -256,6 +271,12 @@ class RunWorker(QThread):
             self.failed.emit("Cancelled")
         except Exception as e:  # noqa: BLE001
             logger.exception("Run failed")
+            # Nothing was rendered yet and the server is gone: the run isn't
+            # at fault, so it is handed back to wait for a server.
+            if not self._prompt_id and not self._cancelled and not self._client.alive(attempts=3):
+                self._log(f"The server stopped answering: {e}")
+                self.server_lost.emit(str(e))
+                return
             self.failed.emit(str(e))
 
     # ------------------------------------------------------------------ #

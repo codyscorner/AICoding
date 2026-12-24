@@ -1,5 +1,13 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.27.0
+- **Create with no server running no longer fails with a 404.** Create now checks that ComfyUI answers before anything is uploaded. If it doesn't, the runs stay in the queue (View Queue, reorder, remove and Clear Queue all work on them) and start by themselves, in order, once there is a server
+- **RunPod mode: the pod launcher starts by itself**, as it does when the app opens. Pods already running are offered first, otherwise your pods are tried in order (no extra "start a pod?" question). **Keep Trying** holds the queue until a pod frees up, and more runs can be added meanwhile. If you close the launcher or the retry window runs out, the runs stay held and **Start Pod** picks them up. **Switch to Local** moves them to local ComfyUI
+- **Local mode: a message says ComfyUI isn't running** and to start it. The app asks every 5 seconds, closes the message and starts the held runs when it is ready
+- **A pod that goes away between queued runs doesn't fail the rest of the queue.** The run that couldn't start goes back to the front and the launcher starts. A pod lost in the middle of a render is not covered by this
+- Quitting with held runs asks first, because the queue is not saved
+- Fix: cancelling the launcher while it waited for ComfyUI on a running pod showed an "Unavailable: cancelled" error
+
 ### v2.26.1
 - **OpenRouter lists paid models too, with prices.** Fetch Models now lists every OpenRouter text model (about 370), each with 👁 if it can see pictures and its price, e.g. `google/gemini-3.5-flash  👁  · $1.50 / $9.00 per M tokens`; paid ones use the account's credit. **Free models only** brings back the :free list. `:batch` variants (batch API only) and music/image generators are left out
 - **Type to filter** in the Model and Vision model boxes (any part of the name, e.g. `gemini flash`)

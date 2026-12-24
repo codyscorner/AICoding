@@ -138,6 +138,10 @@ class RunningPodDialog(QDialog):
 class PodControl(QWidget):
     server_changed = pyqtSignal()      # pod came up / went away — refresh the mode label
     log = pyqtSignal(str)              # progress lines, echoed into the active run panel
+    # How a pod launch ended, for the runs main_window is holding: "ready",
+    # "local" (switched to Local), "retrying" (Keep Trying), or "stopped"
+    # (closed, cancelled, failed or gave up: nothing is looking for a pod).
+    launch_ended = pyqtSignal(str)
 
     def __init__(self, config, is_busy: Callable[[], bool], parent=None):
         super().__init__(parent)
@@ -152,6 +156,7 @@ class PodControl(QWidget):
         self._progress: QProgressDialog | None = None
         self._stop_when_idle = False
         self._warned = False
+        self._chain_reported = False    # this start chain has already said how it ended
         self._quiet = False             # retry sweeps run without the modal dialog
         self._retry_deadline = 0.0      # epoch seconds; 0 = not retrying
         self._retry_timer = QTimer(self)
@@ -301,6 +306,49 @@ class PodControl(QWidget):
         if ans == QMessageBox.StandardButton.Yes:
             self.start_chain()
 
+    def can_start(self) -> bool:
+        return runpod_api.have_key()
+
+    def launch_for_runs(self):
+        """Create was pressed in RunPod mode and no pod answers. Same flow as
+        at launch, minus the "start a pod?" question (Create already said so):
+        pick from the pods that are up, else try them all in order. How it
+        went arrives through launch_ended."""
+        if self._start_worker is not None:
+            return                      # already on it; its outcome will follow
+        if self._retrying():
+            self.launch_ended.emit("retrying")
+            return
+        try:
+            pods = runpod_api.list_pods()
+        except runpod_api.RunPodError as e:
+            self.log.emit(f"RunPod: couldn't list pods ({e})")
+            QMessageBox.warning(self, "RunPod", f"Couldn't reach RunPod to start a pod:\n\n{e}")
+            self.launch_ended.emit("stopped")
+            return
+        if self._pod_id:
+            pod = next((p for p in pods if p.get("id") == self._pod_id), {})
+            if runpod_api.gpu_state(pod) in ("ok", "pending"):
+                # Our pod is up, ComfyUI on it just isn't answering yet.
+                self.start_chain(prefer=self._pod_id)
+                return
+            self.log.emit(f"RunPod: {self._pod_id} is no longer running")
+            self._forget()
+            self._refresh_button()
+        session_id, left_running = self._read_session()
+        running = [p for p in self._running_pods(pods, session_id)
+                   if p.get("id") not in self._stopped_at_launch]
+        if not running:
+            self.start_chain()
+            return
+        self._choose_running(running, session_id, left_running)
+        if self._start_worker is not None:
+            return                      # "Start another pod"
+        if self._pod_id:
+            self.start_chain(prefer=self._pod_id)      # "Use selected": wait for its ComfyUI
+        else:
+            self.launch_ended.emit("stopped")
+
     def _read_session(self) -> tuple[str, bool]:
         """(pod id this app had last time, whether it was left running on purpose)."""
         try:
@@ -446,9 +494,11 @@ class PodControl(QWidget):
         else:
             self.start_chain()
 
-    def start_chain(self, quiet: bool = False):
+    def start_chain(self, quiet: bool = False, prefer: str = ""):
+        """prefer: a pod to try (or, if it is up, use) ahead of the saved order."""
         if self._start_worker is not None:
             return
+        self._chain_reported = False
         self._quiet = quiet
         if not runpod_api.have_key():
             QMessageBox.warning(self, "No API key",
@@ -456,6 +506,8 @@ class PodControl(QWidget):
             return
 
         order = list(self._config.get("runpod_pod_order", []) or [])
+        if prefer:
+            order = [prefer] + [p for p in order if p != prefer]
         gpu_order = list(self._config.get("runpod_gpu_order", []) or [])
         # Pods the launch chooser said to leave alone (in use by another app)
         # stay out of every sweep this session, retries included.
@@ -496,6 +548,11 @@ class PodControl(QWidget):
         self._start_worker = None
         self._close_progress()
         self._refresh_button()
+        if not self._chain_reported:    # cancelled: the worker ends without a word
+            if self._retrying():
+                self._schedule_next()
+            else:
+                self.launch_ended.emit("stopped")
 
     def _adopt(self, pod_id: str, url: str, owned: bool = True):
         """Point the app at this pod and switch to RunPod mode."""
@@ -510,10 +567,12 @@ class PodControl(QWidget):
         self._poll()
 
     def _on_ready(self, pod_id: str, url: str):
+        self._chain_reported = True
         was_retrying = self._retrying()
         self._retry_deadline = 0.0
         self._retry_timer.stop()
-        self._adopt(pod_id, url)
+        # Waiting on the pod already connected doesn't change who started it.
+        self._adopt(pod_id, url, owned=self._owned if pod_id == self._pod_id else True)
         self.log.emit(f"RunPod: {pod_id} ready at {url}")
         if was_retrying:
             # You walked away expecting this, so make some noise and come to
@@ -522,6 +581,7 @@ class PodControl(QWidget):
             win = self.window()
             win.raise_()
             win.activateWindow()
+        self.launch_ended.emit("ready")
 
     # ------------------------------------------------------------------ #
     # Keep trying
@@ -539,6 +599,7 @@ class PodControl(QWidget):
                       f"{int(self._config.get('runpod_retry_interval_min', 10) or 10)} min "
                       f"until {time.strftime('%H:%M', time.localtime(self._retry_deadline))}")
         self._schedule_next()
+        self.launch_ended.emit("retrying")
 
     def cancel_retry(self, why: str = ""):
         if not self._retrying():
@@ -547,6 +608,7 @@ class PodControl(QWidget):
         self._retry_timer.stop()
         self.log.emit(f"RunPod: stopped retrying{f' ({why})' if why else ''}")
         self._refresh_button()
+        self.launch_ended.emit("stopped")
 
     def _schedule_next(self):
         remaining = self._retry_deadline - time.time()
@@ -580,8 +642,10 @@ class PodControl(QWidget):
         self._status_dot.setText("")
         self._alert()
         self._refresh_button()
+        self.launch_ended.emit("stopped")
 
     def _on_exhausted(self, summary: str):
+        self._chain_reported = True
         self._close_progress()
 
         # Mid-retry this fires every sweep; asking again each time would defeat
@@ -644,14 +708,19 @@ class PodControl(QWidget):
             self._adopt(pod_id, runpod_api.proxy_url(pod_id), owned=owned)
             self.log.emit(f"RunPod: nothing else free — using {fb_name}, already running "
                           f"({runpod_api.spend_summary(fallback)})")
+            self.launch_ended.emit("ready")
         elif box.clickedButton() is retry_btn:
             self.begin_retry()
         elif box.clickedButton() is local_btn:
             self._config.set("mode", "local")
             self._config.save()
             self.server_changed.emit()
+            self.launch_ended.emit("local")
+        else:
+            self.launch_ended.emit("stopped")
 
     def _on_failed(self, msg: str):
+        self._chain_reported = True
         self._close_progress()
         # A Fatal is a key or rate-limit problem: every future sweep would fail
         # the same way, so stop retrying rather than nagging every 10 minutes.
@@ -659,6 +728,7 @@ class PodControl(QWidget):
             self.cancel_retry("RunPod returned an error")
             self._alert()
         QMessageBox.warning(self, "RunPod", msg)
+        self.launch_ended.emit("stopped")
 
     def stop_pod(self, quiet: bool = False):
         if not self._pod_id or self._stop_worker is not None:

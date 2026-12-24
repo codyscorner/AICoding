@@ -14,7 +14,7 @@ import alerts
 import model_sync
 from config import ConfigManager
 from media_tools import extract_thumbnail, resolve_ffmpeg
-from run_worker import RunRequest, RunWorker, _base_stem, _workflow_labels
+from run_worker import RunRequest, RunWorker, ServerProbe, _base_stem, _workflow_labels
 from processed import processed_sources
 from ui.library_tab import LibraryTab
 from ui.pod_control import PodControl
@@ -33,6 +33,9 @@ TWO_COLUMN_WIDTH = 2 * (THUMB_SIZE + 14) + 3 * 4 + 12 + 2 + 14
 # Tab positions. Library → Reuse Settings jumps by these.
 TAB_INDEX = {"image": 0, "text": 1, "library": 2}
 
+# How often a server that isn't up yet is asked again while runs wait for it.
+WATCH_MS = 5000
+
 
 class MainWindow(QMainWindow):
     def __init__(self, config: ConfigManager, version: str):
@@ -45,6 +48,17 @@ class MainWindow(QMainWindow):
         self._queue: list[RunRequest] = []
         self._batch_runs = 0            # runs since the app was last idle; 2+ = a queue, alerted on finish
         self._queue_dlg: QueueDialog | None = None
+        # No server to run on: requests stay in _queue until there is one.
+        # "" = not holding, "checking" = asking the server now, "pod" = the pod
+        # launcher or its retries are at work, "watch" = asking every WATCH_MS,
+        # "stopped" = nothing is looking for a pod (dialog closed, gave up).
+        self._hold = ""
+        self._lost_req: RunRequest | None = None     # handed back by a run whose server vanished
+        self._probe: ServerProbe | None = None
+        self._wait_box: QMessageBox | None = None
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(WATCH_MS)
+        self._watch_timer.timeout.connect(self._probe_server)
         # Model check & sync (RunPod mode): requests wait here while the
         # workflow's model files are compared with the pod volume and any
         # missing ones copied across; then they go through _start_checked.
@@ -99,6 +113,7 @@ class MainWindow(QMainWindow):
         self._pod = PodControl(self.config, self._generation_running, self)
         self._pod.server_changed.connect(self._update_mode_label)
         self._pod.log.connect(self._log_everywhere)
+        self._pod.launch_ended.connect(self._on_pod_launch_ended)
         header.addWidget(self._pod)
         refresh_btn = QPushButton("↻ Lists")
         refresh_btn.setObjectName("secondary_btn")
@@ -285,6 +300,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
 
     def _open_settings(self):
+        server_before = self.config.server_url()
         before = {k: self.config.get(k) for k in ("image_dir", "workflow_dir", "ffmpeg_path", "loras_dir", "output_dir", "library_dir")}
         dlg = SettingsDialog(self.config, self)
         if dlg.exec() != SettingsDialog.DialogCode.Accepted:
@@ -306,13 +322,16 @@ class MainWindow(QMainWindow):
             if self.config.get("loras_dir") != before["loras_dir"]:
                 panel.reload_loras_from_folder()
             panel.refresh_rewriter_status()
+        if self._hold and self.config.server_url() != server_before:
+            self._check_server()            # held runs follow the new mode / URL
 
     # ------------------------------------------------------------------ #
     # Running
     # ------------------------------------------------------------------ #
 
     def _start(self, req: RunRequest):
-        if not self.config.server_url():
+        # RunPod mode with no URL yet is fine: starting a pod fills it in.
+        if not self.config.server_url() and not (self.config.is_runpod() and self._pod.can_start()):
             QMessageBox.warning(self, "No server", "Set the ComfyUI URL for the selected mode in Settings first.")
             return
         if self._pod.over_limit():
@@ -327,6 +346,141 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No output folder", "Set the Output folder in Settings first.")
             return
         self.config.save()
+        busy = ((self._worker is not None and self._worker.isRunning()) or self._transfer is not None
+                or self._model_check is not None or self._model_check_scheduled)
+        if busy and not self._hold:
+            self._submit(req)               # the server is in use, so it is there
+            return
+        self._queue.append(req)
+        if self._hold in ("", "stopped"):
+            self._panel_for(req).show_preparing("Checking that ComfyUI is running…")
+            self._check_server()            # one check covers a whole multi-select
+        elif self._hold != "checking":
+            self._panel_for(req).append_log(f"Held #{len(self._queue)}, {self._hold_reason()}: {req.describe()}")
+            self._update_queue_label()
+
+    # ------------------------------------------------------------------ #
+    # Holding runs until there is a server
+    # ------------------------------------------------------------------ #
+
+    def _hold_reason(self) -> str:
+        if self._hold == "pod":
+            return "waiting for a RunPod pod"
+        if self._hold == "stopped":
+            return "no pod running (press Start Pod)"
+        if self._hold == "watch":
+            return "waiting for ComfyUI on the pod" if self.config.is_runpod() else "waiting for local ComfyUI"
+        return ""
+
+    def _set_hold(self, state: str):
+        changed, self._hold = state != self._hold, state
+        if state != "watch":
+            self._watch_timer.stop()
+            box, self._wait_box = self._wait_box, None
+            if box is not None:
+                box.close()
+                box.deleteLater()
+        elif not self._watch_timer.isActive():
+            self._watch_timer.start()
+        reason = self._hold_reason()
+        if reason and changed and self._queue:
+            panel = self._panel_for(self._queue[0])
+            panel.show_waiting(reason[0].upper() + reason[1:])
+            n = len(self._queue)
+            panel.append_log(f"{n} run{'s' if n != 1 else ''} held, {reason}")
+        self._update_queue_label()
+
+    def _check_server(self):
+        self._set_hold("checking")
+        self._probe_server(attempts=2)
+
+    def _probe_server(self, attempts: int = 1):
+        if self._probe is not None:
+            return
+        self._probe = ServerProbe(self.config.server_url(), attempts)
+        self._probe.finished.connect(self._on_probed)
+        self._probe.start()
+
+    def _on_probed(self):
+        probe, self._probe = self._probe, None
+        if probe is None:
+            return
+        probe.wait()
+        if self._hold not in ("checking", "watch"):
+            return
+        if not self._queue:                 # cleared meanwhile
+            self._set_hold("")
+        elif probe.url != self.config.server_url():
+            self._check_server()            # mode or pod changed while asking
+        elif probe.up:
+            self._release_held()
+        elif self._hold == "checking":
+            self._server_missing()
+
+    def _release_held(self):
+        self._set_hold("")
+        batch, self._queue = self._queue, []
+        for req in batch:
+            self._submit(req)
+        self._update_queue_label()
+
+    def _server_missing(self):
+        """Nothing answers for the held runs: bring up a pod, or say what to
+        start and watch for it."""
+        if self.config.is_runpod() and self._pod.can_start():
+            self._set_hold("pod")
+            self._pod.launch_for_runs()
+            return
+        self._set_hold("watch")
+        n = len(self._queue)
+        runs, start = ("Your run is", "starts") if n == 1 else (f"Your {n} runs are", "start")
+        url = self.config.server_url()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        if self.config.is_runpod():
+            box.setWindowTitle("No pod running")
+            box.setText(f"No pod is answering at {url}.\n\n"
+                        "Start it in the RunPod console, or add your RunPod API key in Settings so "
+                        "the app can start one.")
+        else:
+            box.setWindowTitle("Local ComfyUI isn't running")
+            box.setText(f"No local ComfyUI is running at {url}.\n\nPlease start it up.")
+        box.setInformativeText(f"{runs} held in the queue and {start} automatically as soon as "
+                               "ComfyUI is ready. You can keep adding more.")
+        box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+        drop = box.addButton("Clear Queue", QMessageBox.ButtonRole.DestructiveRole)
+        drop.clicked.connect(self._clear_queue)
+        # Not modal: it closes itself once ComfyUI answers, and more runs can
+        # be queued with it open.
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        self._wait_box = box
+        box.show()
+
+    def _on_pod_launch_ended(self, outcome: str):
+        if not self._queue or (self._worker is not None and self._worker.isRunning()):
+            return
+        if outcome in ("ready", "local"):
+            self._check_server()
+        elif self._hold in ("pod", "stopped"):
+            if outcome == "retrying":
+                self._set_hold("pod")
+            elif self._pod.pod_id:
+                # The pod is up but its ComfyUI isn't: keep asking, and let
+                # the idle stop end the billing if it never comes.
+                self._set_hold("watch")
+                self._pod.start_idle_timer()
+            else:
+                self._set_hold("stopped")
+
+    def _hold_emptied(self):
+        """The last held run was removed, so nothing is waited for any more."""
+        if self._hold and not self._queue:
+            self._set_hold("")
+            for panel in self._panels.values():
+                panel.show_waiting("Idle")
+
+    def _submit(self, req: RunRequest):
+        """The server is there: model check (RunPod), then queue or launch."""
         if self.config.is_runpod() and model_sync.check_enabled(self.config.get_all()):
             # Hold the request until the workflow's model files are confirmed
             # on the pod (and copied there / back here if not). Requests that
@@ -349,6 +503,10 @@ class MainWindow(QMainWindow):
 
     def _start_checked(self, req: RunRequest):
         """Queue or launch a request whose models are known to be in place."""
+        if self._hold:
+            self._queue.append(req)         # the server went away during the model check
+            self._update_queue_label()
+            return
         if self._worker is not None and self._worker.isRunning():
             # ComfyUI only works one prompt at a time - hold this one and run
             # it automatically once whatever's running now finishes.
@@ -615,6 +773,7 @@ class MainWindow(QMainWindow):
         self._worker.phase.connect(panel.on_phase)
         self._worker.finished_ok.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
+        self._worker.server_lost.connect(self._on_server_lost)
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
         self._update_queue_label()
@@ -624,7 +783,7 @@ class MainWindow(QMainWindow):
         tooltip = "\n".join(f"{i + 1}. {r.describe()}" for i, r in enumerate(self._queue))
         next_up = f"{self._queue[0].source_name} ({self._queue[0].workflow_label})" if self._queue else ""
         for p in self._panels.values():
-            p.set_queue_status(n, tooltip, next_up)
+            p.set_queue_status(n, tooltip, next_up, self._hold_reason())
         self._refresh_queue_badges()
         if self._queue_dlg is not None:
             self._queue_dlg.set_items(self._active_req, list(self._queue))
@@ -683,6 +842,7 @@ class MainWindow(QMainWindow):
         req = self._queue.pop(index)
         self._panel_for(req).append_log(f"Removed from queue: {req.describe()}")
         self._update_queue_label()
+        self._hold_emptied()
 
     def _move_queued(self, index: int, delta: int):
         target = index + delta
@@ -706,6 +866,7 @@ class MainWindow(QMainWindow):
             self._panel_for(req).append_log(f"Removed from queue: {req.describe()}")
         self._queue.clear()
         self._update_queue_label()
+        self._hold_emptied()
 
     def _cancel(self):
         if self._worker is not None and self._worker.isRunning():
@@ -726,12 +887,27 @@ class MainWindow(QMainWindow):
         if message != "Cancelled":
             QMessageBox.critical(self, "Generation failed", message)
 
+    def _on_server_lost(self, _message: str):
+        """The server was gone before this run got going; it goes back to the
+        front of the queue instead of failing (and the rest after it)."""
+        self._lost_req = self._active_req
+
     def _on_worker_finished(self):
         if self._active_panel is not None:
             self._active_panel.set_running(False)
         self._worker = None
         self._active_panel = None
         self._active_req = None
+        lost, self._lost_req = self._lost_req, None
+        if lost is not None:
+            self._batch_runs -= 1
+            self._queue.insert(0, lost)
+            if self._pod.over_limit():
+                self._pod.run_finished()        # stops the pod; don't start another past the limit
+                self._set_hold("stopped")
+            else:
+                self._server_missing()
+            return
         if self._queue and not self._pod.over_limit():
             self._launch(self._queue.pop(0))
         self._update_queue_label()
@@ -881,6 +1057,18 @@ class MainWindow(QMainWindow):
                 return
             self._worker.cancel()
             self._worker.wait(5000)
+        elif self._hold and self._queue:
+            n = len(self._queue)
+            ans = QMessageBox.question(
+                self, "Runs are waiting",
+                f"{n} run{'s are' if n != 1 else ' is'} still held in the queue, {self._hold_reason() or 'not started yet'}. "
+                "The queue isn't saved. Quit anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         if self._transfer is not None:
             self._transfer.cancel()
             self._transfer.wait(3000)
@@ -905,6 +1093,10 @@ class MainWindow(QMainWindow):
                 self._pod.shutdown()
             else:
                 self._pod.leave_running()
+        self._hold = ""
+        self._watch_timer.stop()
+        if self._probe is not None:
+            self._probe.wait(8000)
         self._close_player()
         if self._queue_dlg is not None:
             self._queue_dlg.close()

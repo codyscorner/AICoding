@@ -31,6 +31,26 @@ class ComfyClient:
         r.raise_for_status()
         return r.json()
 
+    def alive(self, attempts: int = 1, gap: float = 2.0) -> bool:
+        """Is a ComfyUI answering at this URL? Never raises.
+
+        A stopped pod's proxy says 404 and a closed local ComfyUI refuses the
+        connection. A server that accepts the connection but is slow to reply
+        is busy (loading a model), and 401/403 is a server too, so both count
+        as up and the run itself reports whatever is wrong."""
+        for n in range(attempts):
+            if n:
+                time.sleep(gap)
+            try:
+                code = requests.get(f"{self.url}/system_stats", timeout=(5, 15)).status_code
+                if code in (200, 401, 403):
+                    return True
+            except requests.ReadTimeout:
+                return True
+            except requests.RequestException:      # refused, no DNS, blank URL...
+                pass
+        return False
+
     def upload(self, path: Path, subfolder: str = "", overwrite: bool = True) -> str:
         """Upload an image or video into ComfyUI's input folder. Returns the
         name a Load node should reference (``subfolder/name`` when nested)."""

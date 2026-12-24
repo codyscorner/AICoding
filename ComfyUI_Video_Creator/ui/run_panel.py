@@ -2009,13 +2009,14 @@ Queue it anyway?""",
     def set_queue_probe(self, probe):
         self._queue_probe = probe
 
-    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = ""):
+    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = "", held: str = ""):
         """Reflects the app-wide queue (shared across both tabs — ComfyUI
-        only runs one prompt at a time regardless of which tab queued it)."""
+        only runs one prompt at a time regardless of which tab queued it).
+        held: why nothing is running yet ("waiting for a RunPod pod"), or ""."""
         for w in (self._queue_lbl, self._view_queue_btn, self._clear_queue_btn):
             w.setVisible(count > 0)
         if count:
-            text = f"⏳ {count} queued behind this run"
+            text = f"⏳ {count} held, {held}" if held else f"⏳ {count} queued behind this run"
             if next_up:
                 text += f"  —  next: {next_up}"
             self._queue_lbl.setText(text)
@@ -2030,6 +2031,15 @@ Queue it anyway?""",
         self._progress.setFormat("")
         self._progress_lbl.setText(message)
         self.append_log(message)
+
+    def show_waiting(self, message: str):
+        """Nothing is running and runs are held for a server (or no longer
+        are): a still, empty bar with the reason beside it."""
+        self._progress.setStyleSheet("")
+        self._progress.setRange(0, 1)
+        self._progress.setValue(0)
+        self._progress.setFormat("")
+        self._progress_lbl.setText(message)
 
     def set_running(self, running: bool, active: bool = True):
         """running: a job is in progress somewhere; active: this panel owns it."""
