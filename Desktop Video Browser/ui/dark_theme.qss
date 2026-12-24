@@ -99,19 +99,26 @@ QLabel {
 
 /* Scroll bars */
 QScrollBar:vertical {
-    background: #2b2b2b;
-    width: 10px;
+    background: #1c1c1c;
+    width: 14px;
     margin: 0;
+    border-left: 1px solid #444444;
 }
 
 QScrollBar::handle:vertical {
-    background: #555555;
-    border-radius: 5px;
-    min-height: 24px;
+    background: #5b7fe8;
+    border: 1px solid #2b2b2b;
+    border-radius: 6px;
+    min-height: 32px;
+    margin: 1px 1px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: #6a6a6a;
+    background: #7f9bff;
+}
+
+QScrollBar::handle:vertical:pressed {
+    background: #3d6aff;
 }
 
 QScrollBar::add-line:vertical,
@@ -119,25 +126,48 @@ QScrollBar::sub-line:vertical {
     height: 0;
 }
 
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: none;
+}
+
 QScrollBar:horizontal {
-    background: #2b2b2b;
-    height: 10px;
+    background: #1c1c1c;
+    height: 14px;
     margin: 0;
+    border-top: 1px solid #444444;
 }
 
 QScrollBar::handle:horizontal {
-    background: #555555;
-    border-radius: 5px;
-    min-width: 24px;
+    background: #5b7fe8;
+    border: 1px solid #2b2b2b;
+    border-radius: 6px;
+    min-width: 32px;
+    margin: 1px 1px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background: #6a6a6a;
+    background: #7f9bff;
+}
+
+QScrollBar::handle:horizontal:pressed {
+    background: #3d6aff;
 }
 
 QScrollBar::add-line:horizontal,
 QScrollBar::sub-line:horizontal {
     width: 0;
+}
+
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: none;
+}
+
+/* Square where a vertical and a horizontal scroll bar meet */
+QAbstractScrollArea::corner {
+    background: #1c1c1c;
+    border: none;
 }
 
 /* Menu bar */
@@ -185,4 +215,58 @@ QToolTip {
     color: #e0e0e0;
     border: 1px solid #555555;
     padding: 4px;
+}
+
+/* Checkable buttons (player's Info toggle) */
+QPushButton:checked {
+    background-color: #3d6aff;
+    border-color: #3d6aff;
+    color: #ffffff;
+}
+
+/* Info pane: tabs */
+QTabWidget::pane {
+    border: 1px solid #444444;
+    border-radius: 3px;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: #333333;
+    color: #bbbbbb;
+    border: 1px solid #444444;
+    border-bottom: none;
+    padding: 5px 12px;
+    margin-right: 2px;
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+}
+
+QTabBar::tab:selected {
+    background-color: #3d6aff;
+    color: #ffffff;
+}
+
+QTabBar::tab:hover:!selected {
+    background-color: #3a3a3a;
+    color: #e0e0e0;
+}
+
+/* Info pane: text views */
+QTextBrowser, QPlainTextEdit {
+    background-color: #333333;
+    border: 1px solid #444444;
+    border-radius: 3px;
+    selection-background-color: #3d6aff;
+    selection-color: #ffffff;
+}
+
+/* Info pane: tree column headers */
+QHeaderView::section {
+    background-color: #2f2f2f;
+    color: #bbbbbb;
+    border: none;
+    border-right: 1px solid #444444;
+    border-bottom: 1px solid #444444;
+    padding: 4px 6px;
 }

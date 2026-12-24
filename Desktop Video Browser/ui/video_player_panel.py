@@ -16,6 +16,9 @@ def _ms_to_str(ms: int) -> str:
 
 class VideoPlayerPanel(QWidget):
     navigateRequested = Signal(int)  # +1 = next, -1 = previous
+    infoToggled = Signal(bool)       # Info button / I key
+    # (path, {QMediaMetaData.Key: text}, duration_ms) whenever the player learns more about the file
+    mediaInfoChanged = Signal(str, object, int)
 
     def __init__(self):
         super().__init__()
@@ -78,6 +81,12 @@ class VideoPlayerPanel(QWidget):
         self.fullscreen_btn.clicked.connect(self.toggle_fullscreen)
         toolbar.addWidget(self.fullscreen_btn)
 
+        self.info_btn = QPushButton("ⓘ Info")
+        self.info_btn.setCheckable(True)
+        self.info_btn.setToolTip("Show or hide the prompt, settings and properties of the video (I)")
+        self.info_btn.toggled.connect(self.infoToggled)
+        toolbar.addWidget(self.info_btn)
+
         toolbar.addStretch()
 
         self.time_label = QLabel("0:00 / 0:00")
@@ -125,6 +134,7 @@ class VideoPlayerPanel(QWidget):
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.metaDataChanged.connect(self._emit_media_info)
 
         self._duration_ms = 0
         self.current_path: str | None = None
@@ -135,6 +145,7 @@ class VideoPlayerPanel(QWidget):
         QShortcut(QKeySequence(Qt.Key_Right), self, self._seek_forward)
         QShortcut(QKeySequence(Qt.Key_Left), self, self._seek_backward)
         QShortcut(QKeySequence(Qt.Key_M), self, self._toggle_mute)
+        QShortcut(QKeySequence(Qt.Key_I), self, self.info_btn.toggle)
 
     # ------------------------------------------------------------------
     # Public API
@@ -154,6 +165,24 @@ class VideoPlayerPanel(QWidget):
         self.current_path = path
         self.player.setSource(QUrl.fromLocalFile(path))
         self.player.play()
+
+    def media_info(self) -> dict:
+        """The player's metadata for the current file as {QMediaMetaData.Key: text}."""
+        info = {}
+        md = self.player.metaData()
+        for key in md.keys():
+            try:
+                # stringValue, not value(): PySide6 cannot convert the codec/format enum values
+                text = md.stringValue(key)
+            except Exception:
+                continue
+            if text and text != "None":
+                info[key] = text
+        return info
+
+    def _emit_media_info(self) -> None:
+        if self.current_path:
+            self.mediaInfoChanged.emit(self.current_path, self.media_info(), max(0, self.player.duration()))
 
     def toggle_play_pause(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -235,6 +264,7 @@ class VideoPlayerPanel(QWidget):
         self._duration_ms = duration_ms
         self.seek_slider.setRange(0, duration_ms)
         self.time_label.setText(f"0:00 / {_ms_to_str(duration_ms)}")
+        self._emit_media_info()
 
     def _on_error(self, error, error_string: str) -> None:
         self.error_label.setText(f"Cannot play file: {error_string}")

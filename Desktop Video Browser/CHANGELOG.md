@@ -1,6 +1,39 @@
 # Changelog — Desktop Video Browser
 
-## Unreleased
+## [1.4.3] — 2026-12-20
+
+### Changed
+- **The folder tree scrolls sideways to the folder you pick, like Explorer.** Clicking a folder, arrowing to one with the keyboard, or opening a folder from the file list now scrolls the tree left or right so that folder's arrow, icon and name are in view (it starts one indent from the left edge). A folder that already fits on screen doesn't move the view.
+
+## [1.4.2] — 2026-12-20
+
+### Changed
+- **The folder tree scrolls sideways, like the Windows Explorer tree.** Deep folders used to be squeezed to the panel width and cut off with "..." (e.g. "ComfyUI_windows_porta..."). Now the tree is as wide as its widest open folder name, and a horizontal scroll bar appears at the bottom whenever that is wider than the panel. Scrolling is smooth (per pixel), not a column at a time.
+
+## [1.4.1] — 2026-12-18
+
+### Changed
+- **Scroll bars are easy to see now.** They used to be a mid-gray handle on an almost identical gray track, so they nearly disappeared against the file list. The handle is now the app's blue accent (lighter on hover, full blue while dragging) on a near-black track with a thin border, and the bar is a little wider (14 px instead of 10). Applies to every scroll bar: file list, folder tree and the Info pane.
+
+## [1.4.0] — 2026-12-18
+
+### Added
+- **Info pane: the prompt, workflow settings and properties of the selected video.** A fourth pane on the right of the player, shown or hidden with the new **ⓘ Info** button in the player toolbar or the **I** key (remembered across restarts, as are the selected tab and the pane widths). Four tabs:
+  - **Prompt**: the prompt exactly as written, plus the negative prompt, under a one-line summary (seed, steps, CFG, sampler, frames @ fps, LoRA count). Videos from other tools (clipfly and the like) show their Title / Comment / Description text instead. **Copy Prompt** copies the positive prompt(s).
+  - **Settings**: the ComfyUI workflow broken down: video (size, length, frame rate, format, CRF), each sampler (seed, steps, CFG, sampler, scheduler, denoise), models (diffusion model, text encoder, VAE), LoRAs with strength, model sampling shift, input images, and a collapsed "Other node settings" group listing every remaining node input.
+  - **Properties**: file (name, folder, size, modified, created), video (container, duration, resolution and aspect ratio, codec, frame rate, approximate frame count, bitrate, HDR), audio (codec, bitrate) and every text tag in the file.
+  - **Raw**: every tag plus the full ComfyUI JSON, pretty-printed. **Copy All**, and **Save Workflow...** writes the workflow to a .json file you can drop into ComfyUI (the UI-format workflow when the video has one, otherwise the API-format prompt).
+  - Right-click any Settings/Properties row for Copy Value / Copy Setting and Value; hover a row for its full value.
+- Finds ComfyUI metadata however it was saved: the MP4 comment tag written by VHS Video Combine and Video Creator, the separate `prompt` / `workflow` keys written by ComfyUI's own Save Video node, and (by a byte scan) MKV/WebM and other containers.
+- Parsing reuses the ComfyUI Metadata Viewer's parser (copied into `core/comfy_metadata.py`), so link-following, math-expression frame counts and the "other settings" catch-all behave the same in both apps.
+
+### Notes
+- MP4/MOV tags are read from the `moov` box only (a few KB, even when it sits at the end of a large file), on a background thread, so arrowing through a folder stays smooth. Technical details come from the player itself, which already has the file open.
+
+## [1.3.4] — 2026-11-25
+
+### Changed
+- **Much faster startup: the app is now a one-folder build.** `VideoBrowser.exe` is small and loads its runtime files from the `_internal` folder beside it, instead of unpacking about 642 MB to the Temp folder at every launch. In testing with v1.3.3 the window appeared in about 0.6 s (one-file build: 7.2 s). `settings.json` stays next to the EXE.
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: the player's ▶ Play / ⏸ Pause, ■ Stop and ⛶ Full screen.
 
 ## [1.3.3] — 2026-10-17
