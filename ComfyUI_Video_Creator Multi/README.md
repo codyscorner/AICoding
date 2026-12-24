@@ -1,6 +1,16 @@
-# ComfyUI Video Creator
+# ComfyUI Video Creator Multi
 
-Version: 2.27.0
+Version: 0.1.0
+
+**In development: a version of ComfyUI Video Creator that will run one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Running several pods is not built yet; today it does what Video Creator does, on one server, and is hardened so that parallel runs are safe. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
+
+It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\ComfyUI Video Creator Multi`), its own settings file and its own `VideoCreatorMulti/` folder on the pod volume, so it can be used next to Video Creator.
+
+### Recent changes
+
+- **v0.1.0** — own identity; run names that never collide on shared storage; same-named images kept apart; a pod that dies or restarts mid-render gives its run back to the queue instead of hanging. Details in [CHANGELOG.md](CHANGELOG.md)
+
+`Technical_Guide.html` still describes the single-server app this one was copied from.
 
 Single-shot ComfyUI API workflow runner with a dark red theme. Pick an image, or nothing but a prompt (text → video), pick a workflow JSON, press Run, and the finished video lands in a local folder — from a local ComfyUI or a RunPod pod.
 

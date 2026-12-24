@@ -34,7 +34,7 @@ GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models"
 ANTHROPIC_VERSION = "2023-06-01"
-APP_TITLE = "ComfyUI Video Creator"
+APP_TITLE = "ComfyUI Video Creator Multi"
 
 LOCAL = "lmstudio"
 PROVIDERS = {

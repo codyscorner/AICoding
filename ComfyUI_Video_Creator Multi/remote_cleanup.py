@@ -22,9 +22,9 @@ removed bottom-up.
 
 The second half of this module is the bulk "Clean up pod folders" button
 (Settings > Models): it lists everything under this app's own two folders on
-the volume - <output prefix>VideoCreator/ (results, plus the first-frame .png
+the volume - <output prefix>VideoCreatorMulti/ (results, plus the first-frame .png
 and -audio intermediates the per-run delete never sees) and
-<input prefix>VideoCreator/ (the source images/videos uploaded for each run)
+<input prefix>VideoCreatorMulti/ (the source images/videos uploaded for each run)
 - shows the totals for confirmation, then deletes file by file on a QThread.
 Nothing outside those two folders is ever listed or touched.
 
@@ -46,9 +46,11 @@ CFG_INPUT_PREFIX = "s3_input_prefix"          # ComfyUI/input inside the bucket
 DEFAULT_INPUT_PREFIX = "runpod-slim/ComfyUI/input/"
 
 # The subfolder this app uses under both ComfyUI/output and ComfyUI/input
-# (run_worker uploads to input/VideoCreator/ and results are written to
-# output/VideoCreator/<run id>/). The bulk cleanup never leaves these two.
-APP_FOLDER = "VideoCreator"
+# (run_worker uploads to input/VideoCreatorMulti/ and results are written to
+# output/VideoCreatorMulti/<run key>/). The bulk cleanup never leaves these two.
+# Deliberately not Video Creator's "VideoCreator": both apps can share one
+# volume, and a bulk cleanup in either must not delete files the other is using.
+APP_FOLDER = "VideoCreatorMulti"
 
 # The object can lag a moment behind the pod's /view endpoint, and RunPod's
 # endpoint answers an occasional transient 403/404 on HeadObject.

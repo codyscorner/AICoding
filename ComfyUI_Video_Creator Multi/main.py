@@ -1,5 +1,5 @@
 """
-ComfyUI Video Creator
+ComfyUI Video Creator Multi
 
 Single-shot ComfyUI API workflow runner: pick an image (tab 1) or just write
 a prompt (tab 2, text → video), pick a workflow JSON, run it on local ComfyUI or RunPod, and download the finished
@@ -16,14 +16,18 @@ from PyQt6.QtWidgets import QApplication
 from config import CONFIG_NAME, ConfigManager, app_dir
 from ui.main_window import MainWindow
 
-VERSION = "2.27.0"
+VERSION = "0.1.0"
 
-# Windows taskbar icon fix — must run before QApplication is created
-try:
-    import ctypes
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ComfyUI.VideoCreator.1")
-except Exception:
-    pass
+# Own taskbar identity when run from source (python.exe would lend it Python's
+# icon). The EXE keeps Windows' default identity, its own path: an explicit ID
+# that no shortcut carries makes the taskbar show a generic icon. Must run
+# before QApplication is created.
+if not getattr(sys, "frozen", False):
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ComfyUI.VideoCreatorMulti.1")
+    except Exception:
+        pass
 
 
 def _force_foreground(window):
@@ -78,7 +82,7 @@ def _force_taskbar_icon(window, icon_path: Path):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("ComfyUI Video Creator")
+    app.setApplicationName("ComfyUI Video Creator Multi")
 
     icon = _find_icon()
     if icon:

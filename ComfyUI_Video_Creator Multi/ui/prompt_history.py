@@ -37,7 +37,7 @@ from ui.styles import COLORS
 from ui.widgets import NoScrollComboBox
 
 from workflow_tools import FAVORITES_SUFFIX, HISTORY_SUFFIX  # noqa: F401  (single source of truth)
-APP_TAG = "ComfyUI Video Creator"
+APP_TAG = "ComfyUI Video Creator Multi"
 
 
 # --------------------------------------------------------------------- #

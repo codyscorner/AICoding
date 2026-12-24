@@ -1,4 +1,4 @@
-"""Portable config for ComfyUI Video Creator.
+"""Portable config for ComfyUI Video Creator Multi.
 
 The settings file lives next to the EXE (or next to main.py when run from
 source) — never in %APPDATA% — because the app is portable: its whole folder

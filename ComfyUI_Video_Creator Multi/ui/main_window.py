@@ -77,7 +77,7 @@ class MainWindow(QMainWindow):
         # TAB_INDEX order.
         self._panels: dict[str, RunPanel] = {}
 
-        self.setWindowTitle(f"ComfyUI Video Creator v{version}")
+        self.setWindowTitle(f"ComfyUI Video Creator Multi v{version}")
         self.setStyleSheet(STYLESHEET)
         self.resize(1640, 960)
         # 1080p is the minimum supported screen; below ~860px tall the
@@ -99,7 +99,7 @@ class MainWindow(QMainWindow):
         root.setSpacing(8)
 
         header = QHBoxLayout()
-        title = QLabel("ComfyUI Video Creator")
+        title = QLabel("ComfyUI Video Creator Multi")
         title.setObjectName("header")
         header.addWidget(title)
         sub = QLabel(f"v{self.version}  ·  single-shot ComfyUI API workflows: "
@@ -888,8 +888,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Generation failed", message)
 
     def _on_server_lost(self, _message: str):
-        """The server was gone before this run got going; it goes back to the
-        front of the queue instead of failing (and the rest after it)."""
+        """The server went away under this run; it goes back to the front of
+        the queue instead of failing (and the rest after it)."""
         self._lost_req = self._active_req
 
     def _on_worker_finished(self):
@@ -906,7 +906,10 @@ class MainWindow(QMainWindow):
                 self._pod.run_finished()        # stops the pod; don't start another past the limit
                 self._set_hold("stopped")
             else:
-                self._server_missing()
+                # Ask first: a ComfyUI that crashed and restarted is up again
+                # by now, and the queue can simply carry on.
+                self._panel_for(lost).show_preparing("Checking that ComfyUI is running…")
+                self._check_server()
             return
         if self._queue and not self._pod.over_limit():
             self._launch(self._queue.pop(0))
@@ -1024,7 +1027,7 @@ class MainWindow(QMainWindow):
         finished video is always right there, so its first frame is pulled
         as a stand-in starting image instead of hunting for the original."""
         try:
-            cache_dir = Path(tempfile.gettempdir()) / "ComfyUI_Video_Creator_reuse"
+            cache_dir = Path(tempfile.gettempdir()) / "ComfyUI_Video_Creator_Multi_reuse"
             cache_dir.mkdir(parents=True, exist_ok=True)
             # Strip whatever the run that made this video appended (its own
             # workflow label + timestamp) so the new run's own label+stamp

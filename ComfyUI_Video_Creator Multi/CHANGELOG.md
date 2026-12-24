@@ -1,4 +1,18 @@
-# Changelog — ComfyUI Video Creator
+# Changelog — ComfyUI Video Creator Multi
+
+### v0.1.0
+First version, copied from ComfyUI Video Creator v2.27.0. It still uses one server at a time; this version gives it its own identity and makes runs safe to do in parallel.
+- **Its own app.** Name, EXE (`ComfyUI_Video_Creator_Multi.exe`), install folder and taskbar identity are separate from Video Creator's, so building or running one never touches the other. On the pod volume it uses `VideoCreatorMulti/`, so **Clean up pod folders** in either app can't delete files the other is using
+- **Runs can't mix up their results.** A run's folder on the volume was named to the second, so two runs starting in the same second shared one. Each run now has its own folder, and its own time in the file name. A video already in the Library is never overwritten
+- **Two different images with the same name stay apart.** They were uploaded to the same place, so one pod could render the other's picture. The uploaded name now carries a mark made from the picture itself; the same picture used again isn't stored twice
+- **A pod that dies mid-render no longer hangs the app.** A stopped pod is noticed after 2 minutes, no answer at all (a busy pod, or your own internet) after 10, and a ComfyUI that restarted and forgot the run after 1. The run goes back to the front of the queue and starts over, once: a run that loses its server twice fails with a message, because the workflow itself may be running the server out of memory
+- **A dropped download is tried again**, and half a video never shows up in the Library or marks its image as finished
+- Cancel during a server failure now reads as cancelled, not as an error
+- Tests: `test_run_safety.py` covers all of this against a pretend ComfyUI, no pod needed
+
+---
+
+# Earlier history — ComfyUI Video Creator, up to v2.27.0
 
 ### v2.27.0
 - **Create with no server running no longer fails with a 404.** Create now checks that ComfyUI answers before anything is uploaded. If it doesn't, the runs stay in the queue (View Queue, reorder, remove and Clear Queue all work on them) and start by themselves, in order, once there is a server

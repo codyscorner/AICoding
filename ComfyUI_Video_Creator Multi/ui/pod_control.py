@@ -441,7 +441,7 @@ class PodControl(QWidget):
         if session_pod is not None:
             name = session_pod.get("name") or session_id
             opener = (f"You left {name} running when you last quit." if left_running
-                      else f"Video Creator didn't shut down cleanly last time and {name} is still running.")
+                      else f"Video Creator Multi didn't shut down cleanly last time and {name} is still running.")
         elif len(running) == 1:
             opener = (f"{running[0].get('name') or running[0].get('id')} is already running "
                       f"— started outside this app (the Chain Automator, the console…).")

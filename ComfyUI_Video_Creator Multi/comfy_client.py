@@ -15,6 +15,71 @@ import requests
 
 from workflow_tools import STATUS_NODE_LABELS
 
+POLL_EVERY = 3            # seconds between polls when there is no websocket
+CHECK_EVERY = 20          # seconds without news of our prompt before asking the server about it
+GONE_AFTER = 120          # the server refuses us (stopped pod, closed ComfyUI) for this long: it is gone
+SILENT_AFTER = 600        # no answer at all for this long; generous, a busy ComfyUI or our own network can stall
+FORGOTTEN_AFTER = 60      # it answers but doesn't know our prompt: it restarted
+DOWNLOAD_RETRY_DELAY = 5
+
+
+class ServerLost(RuntimeError):
+    """The server went away, or restarted and forgot the prompt, during a run.
+    The run itself did nothing wrong, so it can be started again."""
+
+
+class ServerWatch:
+    """Decides when a server that stopped cooperating is really gone, so a
+    run can't wait forever on a pod that died under it."""
+
+    def __init__(self, proxied: bool, clock: Callable[[], float] = time.monotonic):
+        self._proxied = proxied           # https proxy: no HTTP reply at all points at our own network
+        self._clock = clock
+        self._silent: float | None = None
+        self._refused: float | None = None
+        self._unknown: float | None = None
+
+    def heard(self):
+        """The server said something."""
+        self._silent = self._refused = None
+
+    def known(self):
+        """The server has our prompt."""
+        self.heard()
+        self._unknown = None
+
+    def unknown(self):
+        """The server answers, but has no trace of our prompt."""
+        self.heard()
+        now = self._clock()
+        if self._unknown is None:
+            self._unknown = now
+        elif now - self._unknown >= FORGOTTEN_AFTER:
+            raise ServerLost("The server no longer knows this run; it most likely restarted during the render.")
+
+    def failed(self, error: Exception):
+        """A request to the server failed."""
+        now = self._clock()
+        if self._silent is None:
+            self._silent = now
+        if self._is_refusal(error) and self._refused is None:
+            self._refused = now
+        if self._refused is not None and now - self._refused >= GONE_AFTER:
+            raise ServerLost(f"The server went away during the render ({_short_error(error)}).")
+        if now - self._silent >= SILENT_AFTER:
+            raise ServerLost(f"The server hasn't answered for {SILENT_AFTER // 60} minutes ({_short_error(error)}).")
+
+    def _is_refusal(self, error: Exception) -> bool:
+        """Something answered "not here", as opposed to "too slow" or no reply."""
+        response = getattr(error, "response", None)
+        if response is not None:
+            return response.status_code not in (504, 524)     # the proxy timing out on a busy server
+        if isinstance(error, requests.Timeout):
+            return False
+        # Nobody listening on a local port is a closed ComfyUI. RunPod's proxy
+        # always answers, so no connection there means our own internet.
+        return isinstance(error, requests.ConnectionError) and not self._proxied
+
 
 class ComfyClient:
     def __init__(self, base_url: str, log: Callable[[str], None] | None = None):
@@ -51,20 +116,32 @@ class ComfyClient:
                 pass
         return False
 
-    def upload(self, path: Path, subfolder: str = "", overwrite: bool = True) -> str:
-        """Upload an image or video into ComfyUI's input folder. Returns the
-        name a Load node should reference (``subfolder/name`` when nested)."""
+    def upload(self, path: Path, subfolder: str = "", overwrite: bool = True,
+               name: str = "", attempts: int = 3) -> str:
+        """Upload an image or video into ComfyUI's input folder, as ``name``
+        if given. Returns the name a Load node should reference
+        (``subfolder/name`` when nested).
+
+        Without ``overwrite`` ComfyUI keeps a file that is already there and
+        identical, and saves a different one under a new name, so always use
+        the returned name."""
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         data = {"type": "input", "overwrite": "true" if overwrite else "false"}
         if subfolder:
             data["subfolder"] = subfolder
-        with open(path, "rb") as f:
-            r = requests.post(
-                f"{self.url}/upload/image",
-                files={"image": (path.name, f, ctype)},
-                data=data,
-                timeout=600,
-            )
+        for attempt in range(1, attempts + 1):
+            with open(path, "rb") as f:
+                r = requests.post(
+                    f"{self.url}/upload/image",
+                    files={"image": (name or path.name, f, ctype)},
+                    data=data,
+                    timeout=600,
+                )
+            # Two pods creating the same new folder on the shared volume at
+            # the same moment: ComfyUI answers 500 to one of them.
+            if r.status_code != 500 or attempt == attempts:
+                break
+            time.sleep(1)
         r.raise_for_status()
         info = r.json()
         name = info.get("name", path.name)
@@ -129,7 +206,8 @@ class ComfyClient:
              cancelled: Callable[[], bool]) -> None:
         """Block until the prompt finishes. Live step progress over the
         websocket, HTTP polling if the socket is unavailable. Raises on a
-        server-side execution error."""
+        server-side execution error, and ServerLost when the server is gone
+        or has restarted."""
         try:
             import websocket
         except ImportError:
@@ -148,18 +226,21 @@ class ComfyClient:
         last_minute = 0
         logged_node = None
         started = False
+        watch = ServerWatch(self._proxied)
+        last_news = time.monotonic()      # last message about our prompt, or last time we asked
         try:
             while not cancelled():
+                # Quiet stretch (model load, VAE decode): ask, so neither a
+                # missed finish nor a dead server can hang us forever. Timed
+                # rather than left to the socket timeout, because servers with
+                # a resource monitor chat about other things all the time.
+                if time.monotonic() - last_news >= CHECK_EVERY:
+                    last_news = time.monotonic()
+                    if self._check(prompt_id, watch) == "done":
+                        return
                 try:
                     msg = ws.recv()
                 except websocket.WebSocketTimeoutException:
-                    # Quiet stretch (model load, VAE decode) — confirm via
-                    # history so a missed finish can't hang us forever.
-                    try:
-                        if self._history_done(prompt_id):
-                            return
-                    except requests.RequestException:
-                        pass
                     minute = int(time.time() - start) // 60
                     if minute > last_minute:
                         last_minute = minute
@@ -178,6 +259,9 @@ class ComfyClient:
                     continue
                 mtype = payload.get("type")
                 data = payload.get("data", {}) or {}
+                if mtype == "progress" or data.get("prompt_id") == prompt_id:
+                    last_news = time.monotonic()
+                    watch.known()
                 if mtype == "progress":
                     on_step(int(data.get("value", 0)), int(data.get("max", 1)),
                             str(data.get("node") or ""))
@@ -222,29 +306,52 @@ class ComfyClient:
             raise RuntimeError("ComfyUI reported an execution error — check the server console.")
         return False
 
+    @property
+    def _proxied(self) -> bool:
+        return self.url.lower().startswith("https://")
+
+    def _check(self, prompt_id: str, watch: ServerWatch) -> str:
+        """Ask the server about our prompt: "done", "running", "queued",
+        "waiting" (it answers but doesn't list the prompt) or "no answer".
+        Raises on an execution error, and ServerLost once ``watch`` has seen
+        enough."""
+        try:
+            r = requests.get(f"{self.url}/queue", timeout=10)
+            r.raise_for_status()
+            q = r.json()
+            if prompt_id in [item[1] for item in q.get("queue_running", [])]:
+                watch.known()
+                return "running"
+            if prompt_id in [item[1] for item in q.get("queue_pending", [])]:
+                watch.known()
+                return "queued"
+            if self._history_done(prompt_id):
+                return "done"
+            in_history = bool(self.history(prompt_id))
+        except requests.RequestException as e:
+            self._log(f"No answer from the server: {_short_error(e)}")
+            watch.failed(e)
+            return "no answer"
+        if in_history:
+            watch.known()
+        else:
+            watch.unknown()
+        return "waiting"
+
     def _poll(self, prompt_id: str, cancelled: Callable[[], bool]) -> None:
-        elapsed = 0
+        watch = ServerWatch(self._proxied)
+        labels = {"running": "Running", "queued": "Queued", "waiting": "Waiting for history"}
+        start = time.monotonic()
+        last_minute = 0
         while not cancelled():
-            time.sleep(3)
-            elapsed += 3
-            try:
-                q = requests.get(f"{self.url}/queue", timeout=10).json()
-                running = [item[1] for item in q.get("queue_running", [])]
-                pending = [item[1] for item in q.get("queue_pending", [])]
-                if prompt_id in running:
-                    if elapsed % 60 == 0:
-                        self._log(f"Running... ({elapsed // 60}m)")
-                    continue
-                if prompt_id in pending:
-                    if elapsed % 60 == 0:
-                        self._log(f"Queued... ({elapsed // 60}m)")
-                    continue
-                if self._history_done(prompt_id):
-                    return
-                if elapsed % 60 == 0:
-                    self._log(f"Waiting for history... ({elapsed // 60}m)")
-            except requests.RequestException as e:
-                self._log(f"Poll error: {e}")
+            time.sleep(POLL_EVERY)
+            state = self._check(prompt_id, watch)
+            if state == "done":
+                return
+            minute = int(time.monotonic() - start) // 60
+            if minute > last_minute and state in labels:
+                last_minute = minute
+                self._log(f"{labels[state]}... ({minute}m)")
 
     # ------------------------------------------------------------------ #
     # Outputs
@@ -281,29 +388,45 @@ class ComfyClient:
         return []
 
     def download(self, file_info: dict, dest: Path, attempts: int = 6) -> Path:
+        """Save one output file as ``dest``. A failed attempt, including a
+        connection that drops halfway, is retried from the start."""
         params = {
             "filename": file_info["filename"],
             "subfolder": file_info.get("subfolder", "") or "",
             "type": file_info.get("type", "output") or "output",
         }
-        dl = None
-        for attempt in range(attempts):
-            dl = requests.get(f"{self.url}/view", params=params, timeout=600, stream=True)
-            if dl.status_code == 200:
-                break
-            self._log(f"Not ready, retrying ({attempt + 1}/{attempts})...")
-            time.sleep(5)
-        dl.raise_for_status()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest, "wb") as f:
-            for chunk in dl.iter_content(1024 * 1024):
-                f.write(chunk)
+        for attempt in range(1, attempts + 1):
+            try:
+                with requests.get(f"{self.url}/view", params=params, timeout=600, stream=True) as dl:
+                    dl.raise_for_status()
+                    with open(dest, "wb") as f:
+                        for chunk in dl.iter_content(1024 * 1024):
+                            f.write(chunk)
+                return dest
+            except requests.RequestException as e:
+                if attempt == attempts:
+                    raise
+                self._log(f"Not ready ({_short_error(e)}), retrying ({attempt}/{attempts})...")
+                time.sleep(DOWNLOAD_RETRY_DELAY)
         return dest
 
 
 # --------------------------------------------------------------------- #
 # Error formatting
 # --------------------------------------------------------------------- #
+
+def _short_error(e: Exception) -> str:
+    """One readable phrase; the full text carries the whole URL and more."""
+    response = getattr(e, "response", None)
+    if response is not None:
+        return f"HTTP {response.status_code}"
+    if isinstance(e, requests.Timeout):
+        return "timed out"
+    if isinstance(e, requests.ConnectionError):
+        return "no connection"
+    return type(e).__name__
+
 
 def _format_exec_error(data: dict) -> str:
     node_type = data.get("node_type", "")

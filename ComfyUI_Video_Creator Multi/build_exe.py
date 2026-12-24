@@ -1,5 +1,5 @@
-"""Build ComfyUI_Video_Creator.exe with PyInstaller and deploy it to
-P:\\Apps\\AICoded\\ComfyUI Video Creator.
+"""Build ComfyUI_Video_Creator_Multi.exe with PyInstaller and deploy it to
+P:\\Apps\\AICoded\\ComfyUI Video Creator Multi.
 
 Run with the repo .venv (build.bat does this automatically) — it has PyQt6,
 requests, websocket-client and Pillow. The shared venv also carries heavy
@@ -18,9 +18,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent
 DIST = ROOT / "dist"
-APP_NAME = "ComfyUI_Video_Creator"
+APP_NAME = "ComfyUI_Video_Creator_Multi"
 INTERNAL = "_internal"                           # one-folder build: the runtime lives here
-OUTPUT = Path(r"P:\Apps\AICoded\ComfyUI Video Creator")
+OUTPUT = Path(r"P:\Apps\AICoded\ComfyUI Video Creator Multi")
 FFMPEG_SOURCES = [
     Path(r"P:\Apps\AICoded\ComfyUI Chain Automator\ffmpeg.exe"),
 ]

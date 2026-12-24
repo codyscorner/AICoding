@@ -4,19 +4,23 @@ and downloads the result."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import re
 import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from comfy_client import ComfyClient
-from remote_cleanup import OutputCleaner, enabled as cleanup_enabled
+import requests
+
+from comfy_client import ComfyClient, ServerLost
+from remote_cleanup import APP_FOLDER, OutputCleaner, enabled as cleanup_enabled
 from workflow_folders import library_dir_for, workflow_rel_of
 from workflow_tools import (
     ValueField, analyze, apply_inputs, apply_megapixels, apply_seed, apply_steps,
@@ -32,6 +36,33 @@ RUN_DELIM = "=== New run started ==="
 # Largest seed the app uses — the top of the Seed spin box (a QSpinBox is a
 # signed 32-bit int).
 MAX_SEED = 2_147_483_647
+
+# How often one run may be started over because its server died under it. A run
+# that takes the server down with it (out of memory) must not loop forever.
+MAX_RESTARTS = 1
+RENAME_TRIES = 20                 # half a second apart
+
+_stamp_lock = threading.Lock()
+_last_stamp = 0
+
+
+def new_run_stamp() -> str:
+    """``yyyymmdd_hhmmss`` for a run's file names, never handed out twice.
+    Runs on several pods can start in the same second; the later one gets the
+    next free second, which keeps the pattern that the Library and the
+    finished-image filter recognise."""
+    global _last_stamp
+    with _stamp_lock:
+        _last_stamp = max(int(time.time()), _last_stamp + 1)
+        return time.strftime("%Y%m%d_%H%M%S", time.localtime(_last_stamp))
+
+
+def upload_name(path: Path) -> str:
+    """The name an image gets on the pod volume: its own, plus a mark made
+    from its contents. Two different pictures that are both called image.png
+    stay apart, and the same picture is stored once however often it's used."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    return f"{_safe(path.stem)[:80]}_{digest}{path.suffix.lower()}"
 
 
 @dataclass
@@ -54,6 +85,7 @@ class RunRequest:
     settings_summary: str = ""                     # "Seed: random | Steps: 6 | ..." — queue view only
     thumb_path: Path | None = None                 # the frame this run starts from — queue view only
     output_name: str = ""                          # Text → Video: what to name the file, since there is no source
+    restarts: int = 0                              # times it was started over because the server died mid-render
 
     @property
     def tab_label(self) -> str:
@@ -115,7 +147,7 @@ class RunWorker(QThread):
     phase = pyqtSignal(str)              # a post-sampler phase started
     finished_ok = pyqtSignal(list, dict) # list[str] of local output paths, timing (see run_timing)
     failed = pyqtSignal(str)
-    server_lost = pyqtSignal(str)        # nothing answered before the prompt was accepted; safe to run again
+    server_lost = pyqtSignal(str)        # the server went away, not the run's fault; run it again
 
     def __init__(self, config: dict, req: RunRequest):
         super().__init__()
@@ -128,7 +160,10 @@ class RunWorker(QThread):
         self._client = ComfyClient((url or "").strip(), log=self._log)
         self._base_dir = Path(config.get("_base_dir", str(Path(__file__).parent)))
         self._temp_dir = self._base_dir / "temp"
-        self._run_id = time.strftime("%Y%m%d_%H%M%S")
+        self._stamp = new_run_stamp()                              # in the local file names
+        # The run's own folder on the server. The random part keeps it unique
+        # across every app and PC that writes to the same network volume.
+        self._run_key = f"{self._stamp}_{uuid.uuid4().hex[:6]}"
 
         log_path = self._base_dir / RUN_LOG_NAME
         _trim_log(log_path, keep=50)
@@ -231,7 +266,7 @@ class RunWorker(QThread):
             # Route outputs into a run-specific folder on the server so the
             # history lookup can't confuse them with older files.
             stem = self._output_stem(req)
-            set_output_prefix(workflow, f"VideoCreator/{self._run_id}/{stem}")
+            set_output_prefix(workflow, f"{APP_FOLDER}/{self._run_key}/{stem}")
 
             self.plan.emit(sum(info.sampler_steps), info.post_phases)
             steps = StepTimer(sampler_nodes(workflow))
@@ -271,13 +306,40 @@ class RunWorker(QThread):
             self.failed.emit("Cancelled")
         except Exception as e:  # noqa: BLE001
             logger.exception("Run failed")
-            # Nothing was rendered yet and the server is gone: the run isn't
-            # at fault, so it is handed back to wait for a server.
-            if not self._prompt_id and not self._cancelled and not self._client.alive(attempts=3):
-                self._log(f"The server stopped answering: {e}")
-                self.server_lost.emit(str(e))
-                return
-            self.failed.emit(str(e))
+            if self._cancelled:              # e.g. the server vanished while the cancel was going through
+                self._log("Cancelled.")
+                self.failed.emit("Cancelled")
+            elif self._server_gone(e):
+                self._hand_back(e)
+            else:
+                self.failed.emit(str(e))
+
+    def _server_gone(self, error: Exception) -> bool:
+        """Did the run fail because its server went away, rather than through
+        anything of its own?"""
+        if isinstance(error, ServerLost):
+            return True
+        if self._prompt_id and not isinstance(error, requests.RequestException):
+            return False                     # ComfyUI reported a real error for this run
+        return not self._client.alive(attempts=3)
+
+    def _hand_back(self, error: Exception):
+        """Give the run back to be started again. Before the prompt was
+        accepted that costs nothing; after it, the render starts over, which
+        is only tried MAX_RESTARTS times."""
+        if not self._prompt_id:
+            self._log(f"The server stopped answering: {error}")
+        elif self._req.restarts >= MAX_RESTARTS:
+            self._log(str(error))
+            self.failed.emit(
+                f"{error}\n\nThis run has now lost its server {self._req.restarts + 1} times, so it was not "
+                "started again. If it happens with this workflow every time, the workflow is probably "
+                "running the server out of memory.")
+            return
+        else:
+            self._req.restarts += 1
+            self._log(f"{error} This run goes back to the front of the queue and starts over.")
+        self.server_lost.emit(str(error))
 
     # ------------------------------------------------------------------ #
     # Input handling
@@ -287,7 +349,8 @@ class RunWorker(QThread):
         if info.image_nodes:
             nid, title = info.image_nodes[0]
             self._log(f"Uploading image {image_path.name}...")
-            name = self._client.upload(image_path, subfolder="VideoCreator")
+            name = self._client.upload(image_path, subfolder=APP_FOLDER, overwrite=False,
+                                       name=upload_name(image_path))
             workflow[nid]["inputs"]["image"] = name
             self._log(f"Image → node {nid} ({title or 'Load Image'}) as {name}")
             if len(info.image_nodes) > 1:
@@ -299,7 +362,7 @@ class RunWorker(QThread):
         # fresh run folder and point the loader's directory at it.
         nid, title = info.list_loaders[0]
         if self._runpod:
-            sub = f"VideoCreator/{self._run_id}"
+            sub = f"{APP_FOLDER}/{self._run_key}"
             self._log(f"Uploading image {image_path.name} to {sub}/ ...")
             self._client.upload(image_path, subfolder=sub)
             input_root = (self._cfg.get("runpod_input_dir", "") or "/workspace/runpod-slim/ComfyUI/input").rstrip("/")
@@ -307,7 +370,7 @@ class RunWorker(QThread):
         else:
             root = (self._cfg.get("staging_dir_local", "") or "").strip()
             stage = Path(root) if root else self._temp_dir / "staging"
-            stage = stage / "VideoCreator" / self._run_id
+            stage = stage / APP_FOLDER / self._run_key
             stage.mkdir(parents=True, exist_ok=True)
             shutil.copy2(image_path, stage / image_path.name)
             directory = str(stage)
@@ -347,14 +410,45 @@ class RunWorker(QThread):
         for idx, f in enumerate(files, 1):
             ext = Path(f["filename"]).suffix or ".mp4"
             suffix = f"_{idx}" if len(files) > 1 else ""
-            dest = out_dir / _fit_name(out_dir, stem, f"_{label}_{self._run_id}{suffix}{ext}")
-            self._log(f"Downloading {f['filename']} → {dest.name}")
-            self._client.download(f, dest)
+            self._log(f"Downloading {f['filename']}")
+            # Into a .part file first: if the pod dies halfway, the Library
+            # must not show half a video as this image's finished one.
+            part = out_dir / f"{self._run_key}{suffix}.part"
+            try:
+                self._client.download(f, part)
+            except Exception:
+                part.unlink(missing_ok=True)
+                raise
+            dest = self._place(part, out_dir, stem, f"_{label}_", f"{suffix}{ext}")
             results.append(dest)
             self._log(f"Saved {dest.name} ({dest.stat().st_size // 1024} KB)")
             if cleaner:
                 cleaner.delete_if_downloaded(f, dest)
         return results
+
+    def _place(self, part: Path, out_dir: Path, stem: str, middle: str, end: str) -> Path:
+        """Give a finished download its real name. If another app took that
+        name in the same second, use the next free second; a video that is
+        already there is never overwritten."""
+        locked = 0
+        while True:
+            dest = out_dir / _fit_name(out_dir, stem, f"{middle}{self._stamp}{end}")
+            if not dest.exists():
+                try:
+                    part.rename(dest)        # on Windows this fails rather than replace a file
+                    return dest
+                except FileExistsError:
+                    pass
+                except PermissionError as e:
+                    # Antivirus likes to hold a new file for a moment. The
+                    # download is complete, so never throw it away over that.
+                    locked += 1
+                    if locked > RENAME_TRIES:
+                        raise RuntimeError(f"The video was downloaded but couldn't be renamed ({e}). "
+                                           f"It is saved as {part}") from e
+                    time.sleep(0.5)
+                    continue
+            self._stamp = new_run_stamp()
 
     def _output_stem(self, req: RunRequest) -> str:
         """What a result file is named after: the source image, or for a
