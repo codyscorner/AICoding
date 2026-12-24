@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.3
+- **Fixed: the taskbar showed a generic icon** instead of the ember-on-disc icon (the title bar was fine). The EXE
+  set an explicit AppUserModelID (`AICoded.BurnListCreator`) that neither the Start Menu nor the Desktop shortcut
+  carries, so Windows had no icon source for that taskbar identity. The explicit ID is now only set when running
+  from source (python.exe); the frozen EXE keeps its default path-based identity, so the taskbar uses the EXE's
+  embedded icon and groups with its shortcuts / pins.
+- **One-folder build** (repo standard since 2026-11-25): `BurnListCreator.exe` + `_internal\` instead of one big
+  self-extracting EXE - starts much faster (no unpack to %TEMP% on every launch). The build script backs up both
+  the EXE and `_internal` with a timestamp; `burnlist.db` / `settings.json` next to the EXE are untouched.
+
 ## v1.0.2
 - **Scan tab: Results section** (user request). The empty space under *Hashing* is now **Results — what would be
   burned**, and the small last-scan line from the window bottom moved into it. It shows: files scanned, duplicate

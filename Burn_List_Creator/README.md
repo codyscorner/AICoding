@@ -5,7 +5,7 @@ content, and builds a **deduplicated, disc-sized burn list** (DVD / DVD-DL / Blu
 archive can be burned with no duplicate files. It never modifies source files and does not burn —
 it stages files and writes lists for Windows' burner / ImgBurn.
 
-**Current version: 1.0.2** — all five build phases done (scan, dedupe, plan, export, verify, settings). Full spec: [PLAN.md](PLAN.md).
+**Current version: 1.0.3** — all five build phases done (scan, dedupe, plan, export, verify, settings). Full spec: [PLAN.md](PLAN.md).
 
 ## Design in brief
 - All copies stay in the database; only the burn list is deduplicated (a view ranks copies per hash;
@@ -51,10 +51,15 @@ python main.py --cli discs
 Run the tests: `..\.venv\Scripts\python.exe -m pytest -q`
 
 ## Build
-`build_burnlist.bat` (uses the shared `.venv`, runs the tests, builds, deploys to
-`P:\Apps\AICoded\Burn List Creator\`, keeps a timestamped `.bak`). Bump the version first.
+`build_burnlist.bat` (uses the shared `.venv`, runs the tests, builds a one-folder app, deploys
+`BurnListCreator.exe` + `_internal\` to `P:\Apps\AICoded\Burn List Creator\`, keeps timestamped backups of both).
+Bump the version first.
 
 ## Recent Changes
+### v1.0.3
+- Fixed the generic taskbar icon (the EXE no longer sets an explicit AppUserModelID; it uses its embedded icon).
+- One-folder build (`BurnListCreator.exe` + `_internal\`) for a much faster start.
+
 ### v1.0.2
 - Scan tab **Results** section: files scanned, duplicates left off, already on discs, **eligible to burn** (count + size
   after deduping), estimated disc counts per media, and a by-file-type table. Refreshes automatically.

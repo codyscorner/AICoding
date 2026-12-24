@@ -1,10 +1,12 @@
 @echo off
-:: build_burnlist.bat [nopause] - tests, builds BurnListCreator.exe with the shared .venv, deploys it.
+:: build_burnlist.bat [nopause] - tests, builds the one-folder BurnListCreator app with the shared .venv, deploys it.
 :: Bump VERSION in main.py + README + CHANGELOG BEFORE running this.
 :: "nopause" = don't wait for a key at the end (for scripted runs).
 
 set DEST=P:\Apps\AICoded\Burn List Creator
 set PY=%~dp0..\.venv\Scripts\python.exe
+:: a git worktree has no .venv next to it - fall back to the main checkout's
+if not exist "%PY%" set PY=P:\AI\VideCoding\.venv\Scripts\python.exe
 set RC=0
 
 cd /d "%~dp0"
@@ -17,8 +19,8 @@ if errorlevel 1 (
   goto :end
 )
 
-echo Building EXE...
-"%PY%" -m PyInstaller --noconfirm --onefile --windowed --name BurnListCreator ^
+echo Building one-folder app...
+"%PY%" -m PyInstaller --noconfirm --onedir --windowed --name BurnListCreator ^
   --icon "app_icon.ico" --add-data "app_icon.ico;." ^
   --exclude-module torch --exclude-module torchvision --exclude-module torchaudio ^
   --exclude-module tensorflow --exclude-module keras --exclude-module numpy ^
@@ -34,13 +36,16 @@ if errorlevel 1 (
 
 echo Deploying to "%DEST%"...
 if not exist "%DEST%" mkdir "%DEST%"
-:: keep the replaced EXE as a timestamped .bak (never overwrite a .bak).
+:: keep the replaced EXE and _internal as timestamped backups (never overwrite a backup).
 :: NOTE: STAMP is set on its own line, outside any ( ) block - inside a block %STAMP% expands too early (empty).
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set STAMP=%%t
 if exist "%DEST%\BurnListCreator.exe" if not exist "%DEST%\BurnListCreator_%STAMP%.exe.bak" copy "%DEST%\BurnListCreator.exe" "%DEST%\BurnListCreator_%STAMP%.exe.bak" >nul
-copy /y "dist\BurnListCreator.exe" "%DEST%\BurnListCreator.exe"
+if exist "%DEST%\_internal" if not exist "%DEST%\_internal_%STAMP%.bak" move "%DEST%\_internal" "%DEST%\_internal_%STAMP%.bak" >nul
+copy /y "dist\BurnListCreator\BurnListCreator.exe" "%DEST%\BurnListCreator.exe"
 if errorlevel 1 set RC=1
-echo === Done: %DEST%\BurnListCreator.exe ===
+robocopy "dist\BurnListCreator\_internal" "%DEST%\_internal" /E /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 set RC=1
+echo === Done: %DEST%\BurnListCreator.exe (+ _internal) ===
 
 :end
 if /i not "%~1"=="nopause" pause

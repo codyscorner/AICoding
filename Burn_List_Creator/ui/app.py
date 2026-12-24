@@ -25,7 +25,11 @@ def _already_running() -> bool:
 
 
 def run_gui(version: str) -> int:
-    if sys.platform == "win32":                       # own taskbar identity (not python.exe's)
+    # Own taskbar identity ONLY when run from source (python.exe would otherwise group the window
+    # under Python's icon). The frozen EXE keeps Windows' default identity (its own path), so the
+    # taskbar uses the icon embedded in BurnListCreator.exe and groups with its shortcuts/pins.
+    # An explicit ID that no shortcut carries made the taskbar show a generic tile (v1.0.3 fix).
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         except (AttributeError, OSError):
