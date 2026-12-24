@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ComfyUI Video Creator — Technical Guide</title>
+<link rel="icon" href="Technical_Guide_files/icon.png">
+<link rel="stylesheet" href="Technical_Guide_files/guide.css">
+</head>
+<body>
+<div class="layout">
+
+<nav class="sidebar">
+  <div class="brand"><img src="Technical_Guide_files/icon.png" alt=""><b>ComfyUI Video Creator<br>Technical Guide</b></div>
+  <p class="ver">v2.25.0 · 2026-12-13</p>
+  <input class="filter" type="search" placeholder="Filter sections…" aria-label="Filter sections">
+  <ol></ol>
+</nav>
+
+<main>
+
+<h1>ComfyUI Video Creator <small>Technical Guide · v2.25.0</small></h1>
+<p class="lede">How the app is put together, what happens between pressing <b>Create</b> and a video landing in the Library, which files it reads and writes, and the rules that keep it maintainable. Written for whoever changes the code next, human or agent. Source lives in <code>ComfyUI_Video_Creator/</code> of the VideCoding repo.</p>
+
+<!-- ============================================================ -->
+<h2 id="overview"><span class="num">1</span>What the app is</h2>
+<p>A PyQt6 desktop app that runs <b>one ComfyUI API workflow</b> against <b>one input</b> and downloads the result. The input is either an image (Image → Video tab) or nothing but a prompt (Text → Video tab). The server is a local ComfyUI or a RunPod pod reached through its HTTPS proxy. Finished clips go to a per-workflow folder under the Output folder and show up in the Library tab with the prompt and settings that made them.</p>
+
+<div class="callout rule">
+<p><b>Single videos only.</b> The Video → Extend tab was removed in v2.22.0. Extending, stitching and chaining clips belong to the separate <i>ComfyUI Chain Automator</i>. The two apps share <b>no code</b>: patterns are copied across, never imported. Do not re-add extend features here.</p>
+</div>
+
+<h3>Three tabs, one queue</h3>
+<ul>
+  <li><b>🖼 Image → Video</b>: a <code>MediaBrowser</code> thumbnail grid on the left, a <code>RunPanel</code> on the right. Multi-select queues one run per image.</li>
+  <li><b>✍ Text → Video</b>: a <code>RunPanel</code> alone. Only prompt-only workflows are accepted (no LoadImage / LoadVideo / folder loader).</li>
+  <li><b>📚 Library</b>: finished videos, playback, delete / archive, <i>Produced by</i> pane from the prompt history, <b>Reuse Settings</b>.</li>
+</ul>
+<p>Both run panels feed a single queue owned by <code>MainWindow</code>, because ComfyUI executes one prompt at a time. A <code>PodControl</code> header above the tabs starts, watches and stops RunPod pods.</p>
+
+<h3>Numbers at a glance</h3>
+<table>
+<tr><th>Item</th><th>Value</th></tr>
+<tr><td>Python source</td><td>≈14,400 lines across 34 modules (largest: <code>ui/run_panel.py</code> 1,850, <code>ui/prompt_history.py</code> 1,040, <code>ui/main_window.py</code> 910)</td></tr>
+<tr><td>Runtime deps</td><td>PyQt6 (+ QtMultimedia), requests, websocket-client, Pillow; boto3 lazily for RunPod S3</td></tr>
+<tr><td>Build</td><td>PyInstaller one-folder, ≈266 MB on disk, deployed to <code>P:\Apps\AICoded\ComfyUI Video Creator\</code></td></tr>
+<tr><td>Tests</td><td><code>test_scenes.py</code> (14, no Qt) plus headless scratch checks for the Qt widgets</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="run-build"><span class="num">2</span>Running, building, deploying</h2>
+
+<h3>From source</h3>
+<pre><code>cd P:\AI\VideCoding\ComfyUI_Video_Creator
+run.bat                      :: uses ..\.venv\Scripts\python.exe when it exists
+..\.venv\Scripts\python.exe -m pytest test_scenes.py -q</code></pre>
+<p>The repo <code>.venv</code> holds PyQt6, PyInstaller and boto3. When working in a git <b>worktree</b> the venv is not beside the project, so call it by its full path: <code>P:\AI\VideCoding\.venv\Scripts\python.exe</code>.</p>
+
+<h3>Building the EXE</h3>
+<pre><code>build.bat                                   :: build + deploy (close the app first)
+python build_exe.py --no-deploy             :: build only, result in dist\ComfyUI_Video_Creator\
+python -c "import build_exe as b; b.deploy(b.DIST / b.APP_NAME, b.OUTPUT)"   :: deploy a finished build later</code></pre>
+<ol>
+  <li>Bump <code>VERSION</code> in <code>main.py</code>, add a <code>### vX.Y.Z</code> block at the top of <code>CHANGELOG.md</code>, update <code>README.md</code> where behaviour changed.</li>
+  <li><code>build_exe.py</code> runs PyInstaller with an explicit <code>--exclude-module</code> list (torch, tensorflow, cv2, scipy, pandas, numpy, playwright…). The shared venv carries heavy ML packages; without the excludes the build is roughly ten times larger.</li>
+  <li><code>deploy()</code> refuses while the deployed EXE is open (it tries to open it for append). It renames the live <code>ComfyUI_Video_Creator.exe</code> and <code>_internal\</code> to timestamped <code>.bak</code> names, never overwriting an older backup, then moves the new build in. Settings, <code>scenes.json</code>, logs and <code>ffmpeg.exe</code> beside the EXE are untouched.</li>
+  <li>The Start Menu shortcut sync script runs if present.</li>
+</ol>
+<div class="callout tip"><p>One-folder instead of one-file since v2.22.0: a one-file EXE unpacked ≈260 MB to a temp folder on every launch (7 s). One-folder starts in under a second. Keep the EXE and <code>_internal</code> together.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="architecture"><span class="num">3</span>Architecture</h2>
+<figure>
+  <img src="Technical_Guide_files/architecture.svg" alt="Three lanes: UI widgets on top, core modules in the middle, external services below">
+  <figcaption>Imports only point downward. Core modules marked "no Qt" can be exercised from a terminal (<code>python runpod_api.py wake</code>, <code>test_scenes.py</code>).</figcaption>
+</figure>
+
+<h3>Module map</h3>
+<table class="wide">
+<thead><tr><th>Module</th><th>Lines</th><th>Owns</th></tr></thead>
+<tbody>
+<tr><td><code>main.py</code></td><td>101</td><td>Entry point, <code>VERSION</code>, icon discovery, Windows taskbar AppUserModelID (set only when not frozen), foreground forcing, builds <code>ConfigManager</code> + <code>MainWindow</code>.</td></tr>
+<tr><td><code>config.py</code> <span class="pill noqt">no Qt</span></td><td>128</td><td><code>ConfigManager</code> with the full <code>DEFAULT</code> dict; <code>app_dir()</code> = folder of the EXE (frozen) or of <code>main.py</code>. Loads <code>video_creator_config.json</code> merged over defaults; <code>server_url()</code> / <code>is_runpod()</code>.</td></tr>
+<tr><td><code>workflow_tools.py</code> <span class="pill noqt">no Qt</span></td><td>574</td><td>API-format detection, <code>analyze()</code> → <code>Analysis</code>, all <code>apply_*</code> patchers, LoRA listing, clone / blank-workflow helpers, sidecar suffix constants.</td></tr>
+<tr><td><code>comfy_client.py</code> <span class="pill noqt">no Qt</span></td><td>310</td><td><code>ComfyClient</code>: test, upload, queue, list_models, history, interrupt, websocket wait with HTTP polling fallback, collect_outputs, streamed download. Error formatting for ComfyUI's node errors.</td></tr>
+<tr><td><code>run_worker.py</code> <span class="pill thread">QThread</span></td><td>500</td><td><code>RunRequest</code> dataclass (what a run is), <code>RunWorker</code> (does it), output naming, <code>run_timing</code> / <code>StepTimer</code>, the rotating run log.</td></tr>
+<tr><td><code>scenes.py</code>, <code>scene_renderer.py</code> <span class="pill noqt">no Qt</span></td><td>275 + 88</td><td><code>SceneLibrary</code> (tags → snippets, current / used, looping <code>advance</code>, imports) shared by all panels via <code>get_library()</code>; pure <code>{{tag}}</code> rendering and pasted-reply parsing.</td></tr>
+<tr><td><code>ui/prompt_history.py</code></td><td>1038</td><td>History + favorites sidecar I/O, entry matching, result / source / seed / timing recording, <code>PromptExpandDialog</code>, <code>PromptHistoryDialog</code> (★ Favorites / Recent / All / Archived).</td></tr>
+<tr><td><code>workflow_folders.py</code>, <code>processed.py</code> <span class="pill noqt">no Qt</span></td><td>184 + 91</td><td>Per-workflow Library folder rules, the one-time sort of loose videos, and the "source already done for this workflow" set that hides grid tiles.</td></tr>
+<tr><td><code>runpod_api.py</code> <span class="pill noqt">no Qt</span></td><td>901</td><td>REST v2 + GraphQL client: list / start / stop / inspect pods, balance and spend math, GPU-priority ordering, <code>wake_first_available</code> with the zero-GPU check. Runnable as a CLI.</td></tr>
+<tr><td><code>ui/pod_control.py</code>, <code>ui/pod_worker.py</code> <span class="pill thread">QThread</span></td><td>855 + 113</td><td>Header widget: launch chooser, start chain, keep-trying sweeps, 60 s spend poll, soft spend limit, idle stop, quit prompt, <code>runpod_session.json</code>, <code>runpod_pod.log</code>.</td></tr>
+<tr><td><code>model_sync.py</code> <span class="pill thread">QThread</span></td><td>658</td><td>Model refs from a workflow, local + S3 inventories, <code>plan_sync</code>, <code>S3ModelStore</code> with retries and size verification, <code>ModelCheckWorker</code> / <code>TransferWorker</code>, remote listing cache.</td></tr>
+<tr><td><code>remote_cleanup.py</code> <span class="pill thread">QThread</span></td><td>340</td><td><code>OutputCleaner</code> (per-result delete after a verified download) and the bulk folder scan / cleanup workers behind 🧹 Clean up pod folders.</td></tr>
+<tr><td><code>prompt_rewriter.py</code>, <code>h3_guides.py</code> <span class="pill noqt">no Qt</span></td><td>258 + 556</td><td>LM Studio (OpenAI-compatible) rewrite of a rough idea into a MiniMax H3 prompt; the H3 writing guides embedded verbatim as system prompts.</td></tr>
+<tr><td><code>media_tools.py</code>, <code>file_ops.py</code>, <code>alerts.py</code></td><td>113 + 147 + 126</td><td>ffmpeg discovery / thumbnail / probe / first frame; Recycle-Bin delete via <code>SHFileOperationW</code> and archive moves; in-process alert sound that any key or click silences.</td></tr>
+<tr><td><code>ui/main_window.py</code></td><td>914</td><td>Tabs, the <b>one run queue</b>, the RunPod model gate, worker wiring, queue dialog + thumbnail badges, player lifecycle, Reuse Settings routing, F5 / Ctrl+F shortcuts, close handling.</td></tr>
+<tr><td><code>ui/run_panel.py</code></td><td>1853</td><td>Everything on the right of a run tab: workflow combo (filter-as-you-type), ⧉ Clone / ✚ New, prompt editors, 🪄 AI Rewriter, Scenes strip, LoRA rows, seed / steps / MP / length / Turbo, Create, progress bar, log, results list.</td></tr>
+<tr><td><code>ui/widgets.py</code></td><td>887</td><td><code>MediaBrowser</code> + <code>ThumbnailGrid</code> + image / video loader threads, <code>SearchBox</code>, <code>FilterComboBox</code>, <code>NoScrollComboBox</code>, <code>ElidedLabel</code>.</td></tr>
+<tr><td><code>ui/library_tab.py</code>, <code>ui/video_player.py</code>, <code>ui/queue_dialog.py</code>, <code>ui/clone_dialog.py</code>, <code>ui/scenes_dialog.py</code>, <code>ui/scene_tag_edit.py</code>, <code>ui/settings_dialog.py</code>, <code>ui/styles.py</code></td><td>—</td><td>The remaining windows and the dark red theme (<code>COLORS</code>, one global stylesheet).</td></tr>
+</tbody>
+</table>
+
+<h3>Signals that cross module boundaries</h3>
+<table>
+<tr><th>From</th><th>Signal</th><th>Handled by</th></tr>
+<tr><td><code>RunPanel</code></td><td><code>run_requested(RunRequest)</code>, <code>cancel_requested</code>, <code>show_queue_requested</code>, <code>clear_queue_requested</code>, <code>play_requested(str)</code>, <code>workflows_changed</code>, <code>workflow_selected(rel)</code>, <code>loras_changed(folder, server)</code></td><td><code>MainWindow._wire_panel</code>; the panel also gets a <i>queue probe</i> callback so the duplicate guard can see the live queue without importing it</td></tr>
+<tr><td><code>RunWorker</code></td><td><code>log</code>, <code>plan(total_steps, post_phases)</code>, <code>step(value, max)</code>, <code>phase(label)</code>, <code>finished_ok(paths, timing)</code>, <code>failed(msg)</code></td><td>panel progress / log; <code>MainWindow._on_done</code>, <code>_on_failed</code>, <code>_on_worker_finished</code></td></tr>
+<tr><td><code>PodControl</code></td><td><code>server_changed</code>, <code>log</code></td><td>mode label refresh; log mirrored to every panel</td></tr>
+<tr><td><code>SceneLibrary</code></td><td>plain Python listeners (<code>add_listener</code>)</td><td>each panel's <code>_refresh_scenes</code>; a listener whose widget is gone raises <code>RuntimeError</code> and is dropped</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="lifecycle"><span class="num">4</span>Life of a run</h2>
+<figure>
+  <img src="Technical_Guide_files/run_lifecycle.svg" alt="Create button through gates and queue on the GUI thread, then the worker steps, then back to done handlers">
+  <figcaption>Top: GUI thread. Bottom: the worker. Everything orange is a gate that can refuse or hold the request.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>Create.</b> <code>RunPanel._on_run</code> refuses if any <code>{{tag}}</code> in the prompt has no scene (it would be sent literally). It then loops over the selected sources (one, or the multi-selection in grid order).</li>
+  <li><b>One request per source.</b> <code>_queue_one</code> renders the prompts through the scene library <i>at that moment</i>, collects LoRA edits, seed, steps, megapixels, length, Turbo, the preview text and a thumbnail, and builds a <code>RunRequest</code>. With <i>Next scene after each video</i> on, <code>scenes.advance()</code> runs after each queued source, so a batch walks the scene list.</li>
+  <li><b>Duplicate guard.</b> <code>RunRequest.fingerprint()</code> (workflow, source, prompts, LoRAs, seed, length, steps, MP, turbo, output override, output name) is compared with the running and queued requests. A repeat asks before spending the render time again.</li>
+  <li><b>Gates in <code>MainWindow._start</code>.</b> No server URL, no output folder, or a pod past its spend limit → warning, nothing queued. Config is saved here so the worker's config snapshot is current.</li>
+  <li><b>RunPod model gate.</b> In RunPod mode with <code>model_check_enabled</code>, requests arriving in the same event-loop turn are batched into <code>_model_queue</code> and checked together: <code>ModelCheckWorker</code> → <code>plan_sync</code>. Missing-on-pod files upload, pod-only files prompt (download optional), nowhere files abort the batch. The panel shows a <i>Preparing…</i> busy bar meanwhile.</li>
+  <li><b>Queue or launch.</b> <code>_start_checked</code>: if a worker is running, append to <code>_queue</code> and log <i>Queued #n</i>; otherwise <code>_launch</code> creates a <code>RunWorker(cfg, req)</code>, wires its signals to the owning panel and starts it.</li>
+  <li><b>Worker: patch the graph.</b> Load JSON, <code>analyze()</code>, apply prompts and LoRA edits, pick the seed (random stays within the 31-bit spin-box range so it can be typed back as Fixed), apply length, steps (hi/lo splits rescaled), Turbo toggle, megapixels. Re-analyze so the progress plan matches the patched graph.</li>
+  <li><b>Worker: feed the source.</b> Image tab: upload to ComfyUI's <code>input/VideoCreator/</code> and point the <code>LoadImage</code> node at it; for <code>LoadImageListFromDir</code> workflows the image is staged in a fresh folder (local: <code>temp/staging/VideoCreator/&lt;run_id&gt;/</code>, pod: under <code>runpod_input_dir</code>). Text tab: refuse workflows with any image or video loader, and ones with no prompt field.</li>
+  <li><b>Worker: isolate the output.</b> <code>set_output_prefix(workflow, "VideoCreator/&lt;run_id&gt;/&lt;stem&gt;")</code> so the later history lookup cannot pick up older files. Emit <code>plan</code> (sum of sampler steps, count of VAE / encode / save phases).</li>
+  <li><b>Worker: queue and wait.</b> <code>POST /prompt</code>, then <code>ComfyClient.wait</code> over the websocket (next section). Cancel sends <code>/interrupt</code> from a daemon thread and the wait loop exits on the <code>cancelled()</code> probe.</li>
+  <li><b>Worker: download.</b> <code>GET /history/&lt;id&gt;</code>, collect files from the output nodes, stream each via <code>/view</code> into <code>&lt;Output&gt;/&lt;workflow path&gt;/</code> under <code>&lt;stem&gt;_&lt;label&gt;_&lt;run_id&gt;[_n].ext</code>, path capped at 250 chars. On RunPod, a 3 s pause first lets the proxy see the file; with <code>s3_delete_outputs_after_download</code> the <code>OutputCleaner</code> deletes the pod copy once sizes match.</li>
+  <li><b>Done.</b> <code>finished_ok(paths, timing)</code> → the panel lists results, <code>add_results</code> writes file names, per-file source, real seed and timing into the history entry, the Library refreshes and the source leaves the picker. <code>_on_worker_finished</code> launches the next queued request unless the pod is over its limit; when the queue drains after 2+ runs the alert sound plays and the idle-stop timer starts.</li>
+</ol>
+
+<div class="callout warn"><p>The worker receives a <b>copy</b> of the config dict with <code>_base_dir</code> added. Settings changed while a run is in flight apply to the next run, not the current one.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="workflow-analysis"><span class="num">5</span>Workflow analysis and patching</h2>
+<p>Workflows must be ComfyUI <b>API exports</b> (a flat dict of node id → <code>{class_type, inputs, _meta}</code>). The UI save format is rejected by <code>is_api_format</code> / <code>load_workflow</code>. <code>analyze()</code> walks the nodes once and fills an <code>Analysis</code>:</p>
+
+<table class="wide">
+<thead><tr><th>Analysis field</th><th>Recognised by</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td><code>image_nodes</code>, <code>list_loaders</code>, <code>video_nodes</code></td><td><code>LoadImage</code>; <code>LoadImageListFromDir //Inspire</code>, <code>LoadImagesFromDir //Inspire</code>; <code>LoadVideo</code>, <code>VHS_LoadVideo</code></td><td><code>accepts_image</code> / <code>accepts_video</code>: which tab may run it and where the source is fed</td></tr>
+<tr><td><code>output_nodes</code>, <code>image_output_nodes</code></td><td><code>VHS_VideoCombine</code>, <code>SaveVideo</code>; <code>SaveImage</code>, <code>SaveAnimatedWEBP/PNG</code></td><td>which history outputs to download; prefix patching</td></tr>
+<tr><td><code>prompts</code> (positives then negatives)</td><td><code>CLIPTextEncode.text</code> (negative if the title contains "neg"), any <code>MiniMaxH3*.prompt</code>, <code>PrimitiveStringMultiline.value</code></td><td>prompt editors; negative gets a one-line row with ⤢ Edit</td></tr>
+<tr><td><code>loras</code></td><td>any class with "lora" in its name: <code>lora_name</code> + <code>strength_model/clip/strength</code>, or stack keys <code>lora_NN</code> + <code>strength_NN</code></td><td>LoRA rows; stack slots allow <i>None</i></td></tr>
+<tr><td><code>seed_fields</code></td><td>integer <code>noise_seed</code> or <code>seed</code> inputs</td><td><code>apply_seed</code> sets all of them</td></tr>
+<tr><td><code>length_field</code></td><td><code>PrimitiveFloat</code> titled "duration" (seconds) wins; else integer <code>length</code> on <code>WanImageToVideo</code>, <code>EmptyMiniMaxH3LatentAV</code>, <code>MiniMaxH3ImageToVideo</code>, <code>MiniMaxH3ReferenceToVideo</code>, <code>EmptyHunyuanLatentVideo</code> (frames)</td><td>Length / Duration spinner</td></tr>
+<tr><td><code>mp_fields</code></td><td>any numeric <code>megapixels</code> input; <code>ImageScaleToTotalPixels</code> listed first</td><td>Megapixels spinner shows the scale node's value, applies to all</td></tr>
+<tr><td><code>steps_fields</code>, <code>sampler_steps</code>, <code>post_phases</code></td><td>classes containing "sampler" or <code>BasicScheduler</code> with <code>steps</code> (start/end windows honoured); <code>STATUS_NODE_LABELS</code> nodes</td><td>Steps spinner; progress bar total + phase labels ("Decoding video (VAE)…")</td></tr>
+<tr><td><code>minimax_mode</code>, <code>aspect_ratio</code></td><td><code>MiniMaxH3ReferenceToVideo</code> → Ref2VA; <code>MiniMaxH3ImageToVideo</code> first/last frame wiring → I2VA / FL2VA / L2VA / T2VA; <code>ResolutionSelector.aspect_ratio</code></td><td>the AI Rewriter's mode and resolution fields</td></tr>
+<tr><td><code>turbo</code></td><td><code>MiniMaxH3TurboLoRA</code> + <code>MiniMaxH3TurboSampler</code> + <code>KSamplerSelect</code> all present</td><td>Turbo on/off toggle that rewires both directions safely</td></tr>
+</tbody>
+</table>
+
+<h3>Patchers</h3>
+<p><code>apply_inputs(wf, {(node_id, key): value})</code> is the generic setter used for prompts and LoRA edits. <code>apply_seed</code>, <code>apply_value</code>, <code>apply_steps</code> (proportional rescale of hi/lo splits), <code>apply_megapixels</code>, <code>apply_turbo_toggle</code> and <code>set_output_prefix</code> each return how many fields they touched, which the worker logs. <code>blank_workflow</code> empties prompts and disables LoRAs for ✚ New; <code>unique_workflow_path</code> / <code>save_workflow</code> back ⧉ Clone and <i>Save to workflow</i>.</p>
+
+<div class="callout rule"><p>Sidecar files (<code>*.prompt_history.json</code>, <code>*.prompt_favorites.json</code>) live beside the workflow and are JSON. <code>SIDECAR_SUFFIXES</code> keeps them out of the workflow scanner. Any new sidecar must be added there.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="comfy-protocol"><span class="num">6</span>ComfyUI protocol</h2>
+<p><code>ComfyClient</code> speaks to a local server and to a RunPod proxy identically. The proxy URL needs <b>no authentication</b>; the RunPod API key is only for the control plane.</p>
+<table>
+<thead><tr><th>Call</th><th>Endpoint</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>test()</code></td><td><code>GET /system_stats</code></td><td>Settings → Test connection; 15 s timeout</td></tr>
+<tr><td><code>upload(path, subfolder)</code></td><td><code>POST /upload/image</code> (multipart, <code>type=input</code>, <code>overwrite=true</code>)</td><td>returns <code>subfolder/name</code> for the Load node; 600 s timeout for big sources</td></tr>
+<tr><td><code>queue(workflow)</code></td><td><code>POST /prompt</code> with <code>client_id</code></td><td>node validation errors are reformatted per node (<code>_format_prompt_error</code>)</td></tr>
+<tr><td><code>list_models(folder)</code></td><td><code>GET /models/&lt;folder&gt;</code>, fallback <code>GET /object_info/LoraLoaderModelOnly</code></td><td>⇣ Server LoRA list</td></tr>
+<tr><td><code>wait(...)</code></td><td><code>WS /ws?clientId=…</code>; fallback <code>GET /queue</code> every 3 s</td><td>see below</td></tr>
+<tr><td><code>history(id)</code></td><td><code>GET /history/&lt;prompt_id&gt;</code></td><td>outputs + status; also the "did it finish while the socket was quiet" check</td></tr>
+<tr><td><code>interrupt(id)</code></td><td><code>POST /queue {"delete": [id]}</code> then <code>POST /interrupt</code></td><td>removes a pending prompt, interrupts a running one</td></tr>
+<tr><td><code>download(file, dest)</code></td><td><code>GET /view?filename=&amp;subfolder=&amp;type=</code> streamed</td><td>600 s timeout</td></tr>
+</tbody>
+</table>
+
+<h3>Websocket messages the wait loop acts on</h3>
+<ul>
+  <li><code>progress</code> → <code>on_step(value, max, node)</code>; drives the bar and <code>StepTimer</code>.</li>
+  <li><code>executing</code> with this prompt id → node <code>None</code> means finished; a node whose class is in <code>STATUS_NODE_LABELS</code> emits a phase label.</li>
+  <li><code>execution_error</code> → raised as a readable <code>RuntimeError</code>; <code>execution_interrupted</code> → return.</li>
+  <li>Binary frames (previews) are ignored. On a receive timeout the loop re-checks <code>/history</code> so a missed finish never hangs; a "Running… (Nm)" line is logged once a minute.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="queue"><span class="num">7</span>The run queue</h2>
+<ul>
+  <li><code>MainWindow._queue: list[RunRequest]</code> plus <code>_active_req</code> / <code>_active_panel</code> / <code>_worker</code>. One worker at a time, ever.</li>
+  <li><b>📋 View Queue</b> (<code>QueueDialog</code>) shows the running row and the waiting rows with the start frame, tab, workflow, source and a wrapped prompt; it can move a row up / down, jump it to next, drop it, or clear everything. <code>set_items</code> is re-called on every change.</li>
+  <li>Thumbnails carry badges: green <b>▶ RUNNING</b>, amber <b>#n</b> in queue order (<code>_refresh_queue_badges</code> → <code>MediaBrowser.set_queue_badges</code>).</li>
+  <li>The Create button stays enabled during a run; pressing it queues. <kbd>Space</kbd> on a single selected thumbnail does the same (<code>queue_from_shortcut</code>).</li>
+  <li><code>_batch_runs</code> counts runs since the queue was last empty; the alert sound plays only when that reaches 2 or more, so a single quick run stays silent.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="scenes"><span class="num">8</span>Scenes (<code>{{tag}}</code> snippets)</h2>
+<p>A prompt can contain markers like <code>{{fighting}}</code>. Each tag owns an ordered list of snippets; the <i>current</i> snippet replaces the marker when the prompt is rendered, so only that part of the prompt changes between runs. Everything lives in <code>scenes.json</code> next to the EXE and one <code>SceneLibrary</code> instance is shared by both panels.</p>
+
+<h3>Model</h3>
+<pre><code>{
+  "version": 1,
+  "order": "sequential" | "shuffle",
+  "auto_advance": true,
+  "tags": {
+    "fighting": {
+      "snippets": [{"id": "a1b2c3d4e5", "name": "optional label", "text": "[Shot 2] At 00:03.000, …"}],
+      "current": "a1b2c3d4e5",
+      "used": ["…ids used in this pass…"]
+    }
+  }
+}</code></pre>
+
+<h3>Behaviour</h3>
+<ul>
+  <li><b>Render.</b> <code>SceneLibrary.render(body)</code> → <code>(text, missing_tags)</code>. <code>RunPanel._prompt_overrides</code>, <code>_prompt_tuples</code> and <code>_positive_prompt_preview</code> all render, so the server, the history and the queue view see the substituted text. <code>_unresolved_tags</code> blocks Create when a tag has no snippet.</li>
+  <li><b>Advance.</b> <code>advance(tags)</code> marks each tag's current snippet used and moves to the next unused one (next in list, or random unused when shuffling). When every snippet is used the marks clear and a new pass starts: in order 5 → 1, shuffle picks any snippet but the one just used. It returns the tags that looped. <b>There is no exhausted state and no reset button on the strip</b>; the Scenes dialog keeps a <i>Clear ✓ used marks</i> for starting a pass over by hand.</li>
+  <li><b>Per video in a batch.</b> <code>_on_run</code> advances <i>inside</i> the source loop, after each <code>_queue_one</code>, so 20 selected images on 5 scenes queue as 1-5, 1-5, 1-5, 1-5. The log line lists the scenes each video got and whether the list looped.</li>
+  <li><b>Strip.</b> Appears only when a positive prompt contains a tag: per tag ◀ combo ▶, <code>n / N (k used)</code>, the <i>Next scene after each video</i> checkbox, <i>In order / Shuffle (no repeats)</i>, and a one-line "Sends:" preview. A 400 ms timer (<code>_scene_timer</code>) debounces prompt edits before refreshing.</li>
+  <li><b>Right-click insert.</b> <code>SceneTagEdit</code> adds a 🎬 submenu to the editor's standard context menu: one entry per tag, plus <i>＋ New tag…</i>. With text selected the marker replaces it and the selected text is saved as a scene of that tag (deduped by text) and made current, so the rendered prompt is unchanged. Also used in the ⤢ Expand window.</li>
+  <li><b>Imports.</b> <i>Import from Paste</i> parses a numbered AI reply into named snippets (<code>parse_scenarios</code>); <i>Import Placeholder data.json</i> merges tags from the Document Update Placeholder app, skipping duplicate texts.</li>
+</ul>
+<div class="callout tip"><p><code>scene_renderer.py</code> is a copy of the Placeholder app's renderer, so both apps accept the same marker syntax (<code>{{ tag }}</code> with optional spaces, names of letters, digits, <code>_</code> and <code>-</code>).</p></div>
+
+<!-- ============================================================ -->
+<h2 id="history"><span class="num">9</span>Prompt history, favorites, done-tracking</h2>
+<h3>History entry</h3>
+<pre><code>{
+  "timestamp": "2026-12-13 13:02:44",
+  "positive": "…all positive prompts joined…",  "negative": "…",
+  "prompts": {"6|text": {"label": "MiniMax H3 Prompt", "negative": false, "text": "…"}},
+  "settings": {"mode": "runpod", "seed": null, "steps": 8, "megapixels": 0.4, "length": 14,
+               "loras": [{"label": "…", "name": "…", "strengths": {"strength": 0.7}}], "turbo": true, …},
+  "source": "Kissing_73025_808p.png",
+  "results": ["Kissing_73025_MiniMax_Fighting_20261213_130244.mp4"],
+  "sources": {"Kissing_73025_MiniMax_Fighting_20261213_130244.mp4": "Kissing_73025_808p.png"},
+  "seeds":   {"Kissing_73025_MiniMax_Fighting_20261213_130244.mp4": 1234567890},
+  "timing":  {"run_seconds": 310.2, "render_seconds": 271.9, "sampler_steps": 8, "step_seconds": 30.1},
+  "app": "video_creator", "archived": false
+}</code></pre>
+<ul>
+  <li><b>One entry per prompt + settings</b>, not per source: <code>_same_run</code> ignores the source, so a prompt run over five images is one row with five results. Which image made which file is in <code>sources</code>.</li>
+  <li><code>find_or_append_entry</code> returns the entry index before the run; the worker's results are attached to that index when it finishes (<code>history_index</code> on the request).</li>
+  <li>Retired settings keys from the Extend era (<code>video_input_mode</code>, <code>extend_stitch</code>) are ignored when comparing, so old entries still match today's runs.</li>
+  <li><b>Favorites</b> are copies in <code>&lt;workflow&gt;.prompt_favorites.json</code>; deleting or archiving history never loses one. The History dialog has ★ Favorites / Recent / All / Archived tabs with multi-select archive, unarchive and delete.</li>
+  <li><b>Reuse Settings</b> (Library) reloads workflow, prompts, LoRAs, seed, steps and length into the right tab; for an image run the start frame is extracted from the video's first frame with ffmpeg. Connection mode and URL are deliberately <i>not</i> carried over.</li>
+</ul>
+
+<h3>Why a tile disappears from the Image grid</h3>
+<p><code>processed.processed_sources(workflow)</code> returns the source names that this workflow's history maps to a result file <b>still present</b> in the workflow's Library folder (case-insensitive, mtime-cached per history file). <code>MediaBrowser._mark_processed</code> is the single place that decides a tile's visibility: hidden if done and <i>Show all</i> is off, or if it fails the search. Delete the video and the source comes back.</p>
+
+<!-- ============================================================ -->
+<h2 id="files"><span class="num">10</span>Files on disk</h2>
+<figure>
+  <img src="Technical_Guide_files/data_files.svg" alt="Folders next to the EXE, the workflows folder with sidecars, the output folder layout, the images folder and the S3 prefixes">
+  <figcaption>Everything the app owns is portable: next to the EXE, next to the workflow it belongs to, or under the Output folder.</figcaption>
+</figure>
+<h3>Output naming</h3>
+<p><code>&lt;source stem&gt;_&lt;workflow label&gt;_&lt;YYYYMMDD_HHMMSS&gt;[_n].&lt;ext&gt;</code>, where the label is the workflow's subfolder name when it has one, else its file stem. Text → Video uses the typed Output name or <code>T2V</code>. On a Reuse retry, <code>_base_stem</code> strips earlier labels and stamps so names do not grow. <code>_fit_name</code> keeps the full path under 250 characters. The folder is <code>&lt;Output&gt;/&lt;workflow path without .json&gt;/</code> unless <code>output_per_workflow</code> is off or the run came from Reuse (which writes back into that video's own folder).</p>
+
+<!-- ============================================================ -->
+<h2 id="runpod"><span class="num">11</span>RunPod: pods, models, cleanup</h2>
+<figure>
+  <img src="Technical_Guide_files/runpod_flow.svg" alt="Launch chooser, start chain with zero-GPU check, adopt, retry sweeps, spend poll, soft limit, idle stop">
+  <figcaption>Pod lifecycle as the app sees it. Nothing here creates or terminates pods; it resumes and stops ones you already own.</figcaption>
+</figure>
+
+<h3>Pod control (<code>ui/pod_control.py</code> + <code>runpod_api.py</code>)</h3>
+<ul>
+  <li><b>Ordering.</b> <code>resolve_order</code> sorts candidates by <code>runpod_gpu_order</code> (card model, best first) then <code>runpod_pod_order</code> (pod ids within a model). Unlisted models sort last.</li>
+  <li><b>Zero-GPU check.</b> A stopped pod is pinned to one machine; if its card was rented out it resumes RUNNING with no GPU, billing, CPU only. <code>wake_first_available</code> detects this, stops that pod and moves on. This is the reason the chain exists.</li>
+  <li><b>Launch chooser.</b> If pods are already running (left up on purpose, or used by the Chain Automator), <code>RunningPodDialog</code> offers use / start another / stop / skip. Pods marked "leave alone" are excluded from every sweep this session.</li>
+  <li><b>Keep trying.</b> <code>begin_retry</code> sweeps quietly every <code>runpod_retry_interval_min</code> for <code>runpod_retry_window_min</code>; success or expiry plays the alert and raises the window. A <code>Fatal</code> (bad key, rate limit) stops retrying rather than nagging.</li>
+  <li><b>Spend.</b> Polled every 60 s: uptime × hourly cost, plus GraphQL balance. At <code>runpod_spend_warn_fraction</code> it warns; at the limit <code>over_limit()</code> blocks new runs, the current run finishes, then <code>run_finished()</code> stops the pod if this app started it (<code>owned</code>).</li>
+  <li><b>Idle stop and quit.</b> <code>start_idle_timer</code> arms when the queue drains; any new run cancels it. On close the app asks whether to stop whichever pod is connected (unless <code>runpod_auto_stop_on_exit</code> is off). <code>runpod_session.json</code> records the pod this app started so a crash is cleaned up next launch.</li>
+</ul>
+
+<h3>Model check and sync (<code>model_sync.py</code>)</h3>
+<ul>
+  <li><code>models_in_workflow</code> turns every model-looking input (<code>MODEL_EXTS</code>) into a <code>ModelRef</code> with its ComfyUI folder (checkpoints, diffusion_models, vae, text_encoders, clip_vision, upscale_models, loras…).</li>
+  <li><code>plan_sync</code> compares the local models root (<code>models_dir</code>, default parent of <code>loras_dir</code>) with the S3 listing under <code>s3_models_prefix</code>: local-only → upload, pod-only → download only when <code>model_sync_download</code> or the user says yes, size mismatch → reported, nowhere → the batch is dropped with a message.</li>
+  <li><code>S3ModelStore</code> uses the boto3 profile <code>s3_profile_name</code> (import from the S3 Browser app's config is one click). Transfers retry with back-off, check "already landed" before re-sending and verify sizes after. Uploads over roughly 6–7 GB hit RunPod's server-side merge timeout (HTTP 524); <code>is_merge_timeout</code> recognises it and the file is reported, not re-sent.</li>
+  <li>Progress signals carry Python objects, not C ints: byte counts above 2 GB overflowed a <code>pyqtSignal(int)</code> once.</li>
+</ul>
+
+<h3>Remote cleanup (<code>remote_cleanup.py</code>)</h3>
+<p>Opt-in per-result delete after a verified download (object exists, sizes equal, local file non-empty, real output not a preview), plus the bulk 🧹 Clean up pod folders button that scans and empties only <code>&lt;s3_output_prefix&gt;VideoCreator/</code> and <code>&lt;s3_input_prefix&gt;VideoCreator/</code>. RunPod's S3 answers 307 to bulk deletes, so it is one <code>delete_object</code> per file, then empty folders deepest-first. All failures are logged and swallowed: cleanup must never fail a run.</p>
+
+<!-- ============================================================ -->
+<h2 id="rewriter"><span class="num">12</span>AI Rewriter (LM Studio)</h2>
+<p>The 🪄 AI Rewriter checkbox on a MiniMax H3 workflow sends the rough prompt to LM Studio's OpenAI-compatible endpoint (<code>rewriter_base_url</code>, default <code>http://127.0.0.1:1970/v1</code>, model <code>rewriter_model</code>). <code>prompt_rewriter.build_messages</code> embeds the full H3 writing guide from <code>h3_guides.py</code> as the system prompt, picks the mode from <code>Analysis.minimax_mode</code> (T2VA, I2VA, FL2VA, L2VA, Ref2VA) and fills duration and aspect ratio from the workflow. The reply is validated for the expected field names (<code>integrated_multimodal_description</code>, <code>overall_soundscape</code>, <code>non_diegetic_music</code>; the Ref2VA set differs) and replaces the editor text. Timeout is 600 s because a local 20–30B model can take minutes to read the guide. <code>_LMStudioCheckThread</code> probes reachability so the checkbox only shows when the server answers.</p>
+
+<!-- ============================================================ -->
+<h2 id="config"><span class="num">13</span>Configuration reference</h2>
+<p><code>video_creator_config.json</code> beside the EXE, merged over <code>ConfigManager.DEFAULT</code>. Written by the Settings dialog (tabs: Server, Folders, RunPod, Models, Prompts) and by a few remembered-state setters. <input data-filter="#cfg" data-count="#cfgcount" type="search" placeholder="filter keys…" style="margin-left:8px;padding:3px 6px;background:var(--bg-input);color:var(--fg);border:1px solid var(--border);border-radius:4px"> <span id="cfgcount" style="color:var(--fg-dim);font-size:12px"></span></p>
+<table id="cfg" class="wide">
+<thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>mode</code></td><td><code>local</code></td><td><code>local</code> or <code>runpod</code>; picks which URL <code>server_url()</code> returns</td></tr>
+<tr><td><code>comfyui_url</code></td><td><code>http://127.0.0.1:8000</code></td><td>Local ComfyUI</td></tr>
+<tr><td><code>runpod_url</code></td><td>""</td><td>Pod proxy URL; written by PodControl when a pod is adopted</td></tr>
+<tr><td><code>runpod_gpu_order</code></td><td><code>[]</code></td><td>GPU models best first; outranks pod order</td></tr>
+<tr><td><code>runpod_pod_order</code></td><td><code>[]</code></td><td>Pod ids best first within a GPU model</td></tr>
+<tr><td><code>runpod_auto_prompt</code></td><td><code>true</code></td><td>Offer to start a pod on launch</td></tr>
+<tr><td><code>runpod_auto_stop_on_exit</code></td><td><code>true</code></td><td>Ask to stop the connected pod on quit</td></tr>
+<tr><td><code>runpod_spend_limit</code></td><td><code>0.0</code></td><td>USD per pod session; 0 = none. Soft: current run finishes</td></tr>
+<tr><td><code>runpod_spend_warn_fraction</code></td><td><code>0.8</code></td><td>Warn at this fraction of the limit</td></tr>
+<tr><td><code>runpod_idle_stop_min</code></td><td><code>0</code></td><td>Stop the pod this long after the queue drains; 0 = off</td></tr>
+<tr><td><code>runpod_retry_interval_min</code>, <code>runpod_retry_window_min</code></td><td><code>10</code>, <code>120</code></td><td>Keep-trying sweep cadence and give-up window</td></tr>
+<tr><td><code>alert_sound_path</code>, <code>alert_sound_enabled</code></td><td>"", <code>true</code></td><td>Sound for pod found / gave up / queue of 2+ finished</td></tr>
+<tr><td><code>image_dir</code></td><td>""</td><td>Image → Video grid folder</td></tr>
+<tr><td><code>workflow_dir</code></td><td><code>P:/AI/ComfyLocal/…/Workflow_API</code></td><td>Scanned recursively for API workflows</td></tr>
+<tr><td><code>output_dir</code></td><td>""</td><td>Download root; required before a run</td></tr>
+<tr><td><code>library_dir</code></td><td>""</td><td>Library root; blank = output_dir</td></tr>
+<tr><td><code>output_per_workflow</code></td><td><code>true</code></td><td>Save into <code>&lt;output&gt;/&lt;workflow path&gt;/</code></td></tr>
+<tr><td><code>library_follow</code></td><td><code>true</code></td><td>Library's Workflow selector follows the active tab</td></tr>
+<tr><td><code>archive_dir</code></td><td>""</td><td>Library → Archive destination</td></tr>
+<tr><td><code>library_sort</code>, <code>image_sort</code></td><td><code>Newest First</code>, <code>Name A→Z</code></td><td>Remembered sort orders</td></tr>
+<tr><td><code>loras_dir</code></td><td><code>…/ComfyUI/models/loras</code></td><td>Fills LoRA dropdowns; parent is the default models root</td></tr>
+<tr><td><code>model_check_enabled</code></td><td><code>true</code></td><td>RunPod model gate before each batch</td></tr>
+<tr><td><code>model_sync_download</code></td><td><code>false</code></td><td>Also pull pod-only models to this PC without asking</td></tr>
+<tr><td><code>models_dir</code></td><td>""</td><td>Local ComfyUI/models root; blank = parent of loras_dir</td></tr>
+<tr><td><code>s3_profile_name</code>, <code>s3_region</code>, <code>s3_endpoint_url</code>, <code>s3_bucket_name</code></td><td><code>runpod-s3</code>, "", "", ""</td><td>RunPod S3 access (profile in <code>%USERPROFILE%\.aws\credentials</code>)</td></tr>
+<tr><td><code>s3_models_prefix</code></td><td><code>runpod-slim/ComfyUI/models/</code></td><td>Models folder inside the bucket</td></tr>
+<tr><td><code>s3_delete_outputs_after_download</code></td><td><code>false</code></td><td>Per-result delete on the pod after a verified download</td></tr>
+<tr><td><code>s3_output_prefix</code>, <code>s3_input_prefix</code></td><td><code>runpod-slim/ComfyUI/output/</code>, <code>runpod-slim/ComfyUI/input/</code></td><td>ComfyUI output / input inside the bucket; cleanup scope is <code>…VideoCreator/</code> under each</td></tr>
+<tr><td><code>staging_dir_local</code></td><td>""</td><td>Local staging for folder-loader workflows; blank = app <code>temp</code></td></tr>
+<tr><td><code>runpod_input_dir</code></td><td><code>/workspace/runpod-slim/ComfyUI/input</code></td><td>Absolute input path on the pod for folder-loader staging</td></tr>
+<tr><td><code>ffmpeg_path</code></td><td>""</td><td>Explicit ffmpeg; else <code>ffmpeg.exe</code> beside the EXE, else PATH</td></tr>
+<tr><td><code>image_workflow</code>, <code>text_workflow</code></td><td>""</td><td>Last selected workflow per tab (relative path)</td></tr>
+<tr><td><code>image_blank_template</code>, <code>text_blank_template</code></td><td>""</td><td>Workflow that ✚ New copies on each tab</td></tr>
+<tr><td><code>text_output_name</code></td><td>""</td><td>Last Output name on Text → Video; blank = <code>T2V</code></td></tr>
+<tr><td><code>seed_mode</code>, <code>seed_value</code></td><td><code>random</code>, <code>0</code></td><td>Seed control state</td></tr>
+<tr><td><code>prompt_font_size</code></td><td><code>10</code></td><td>Prompt editor point size (applied as a per-widget stylesheet because the global sheet pins font-size)</td></tr>
+<tr><td><code>panel_split_image</code>, <code>panel_split_text</code></td><td><code>[]</code></td><td>Saved Prompts / Options splitter sizes</td></tr>
+<tr><td><code>rewriter_base_url</code>, <code>rewriter_model</code></td><td><code>http://127.0.0.1:1970/v1</code>, <code>openai/gpt-oss-20b</code></td><td>LM Studio endpoint and model for the AI Rewriter</td></tr>
+</tbody>
+</table>
+<div class="callout rule"><p>The RunPod API key is never in this file. It comes from the <code>RUNPOD_API_KEY</code> environment variable or <code>api_keys.json</code> (<code>{"runpod_api_key": "…"}</code>) beside the EXE, which is gitignored repo-wide. The config file is copied on deploy, so a secret in it would travel with every build.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="threads"><span class="num">14</span>Threads and long work</h2>
+<p>Every network or disk-heavy job runs on a <code>QThread</code> subclass and reports back through signals; the GUI thread never blocks on a socket.</p>
+<table>
+<thead><tr><th>Thread</th><th>Module</th><th>Job</th></tr></thead>
+<tbody>
+<tr><td><code>RunWorker</code></td><td>run_worker</td><td>One full run; cancel via a flag plus an <code>/interrupt</code> call on a daemon thread</td></tr>
+<tr><td><code>ImageLoaderThread</code>, <code>VideoLoaderThread</code></td><td>ui/widgets</td><td>Scan a folder, build / read thumbnail caches, emit tiles in batches; cancellable on refresh</td></tr>
+<tr><td><code>_FileLoader</code></td><td>ui/video_player</td><td>Preloads the next clip's bytes so playlists switch without a stall</td></tr>
+<tr><td><code>_LoraFetchThread</code>, <code>_RewriteThread</code>, <code>_LMStudioCheckThread</code></td><td>ui/run_panel</td><td>Server LoRA list; LM Studio rewrite; LM Studio reachability</td></tr>
+<tr><td><code>PodStartWorker</code>, <code>PodStopWorker</code>, <code>PodListWorker</code>, <code>BalanceWorker</code></td><td>ui/pod_worker</td><td>RunPod control-plane calls</td></tr>
+<tr><td><code>ModelCheckWorker</code>, <code>TransferWorker</code></td><td>model_sync</td><td>Inventory comparison; uploads / downloads with progress and cancel</td></tr>
+<tr><td><code>FolderScanWorker</code>, <code>FolderCleanupWorker</code></td><td>remote_cleanup</td><td>S3 listing and one-by-one deletes for 🧹 Clean up pod folders</td></tr>
+</tbody>
+</table>
+<div class="callout warn"><p>Qt signals declared with <code>int</code> are C ints. Byte counts, file sizes and anything that can exceed 2,147,483,647 must be declared as <code>object</code>, or the emit overflows silently. This bit both the model sync and the upload progress once.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="conventions"><span class="num">15</span>Conventions and gotchas</h2>
+<div class="grid2">
+<div>
+<h4>Product rules</h4>
+<ul>
+  <li>Single videos only; no extend, stitch or chain features.</li>
+  <li>No shared code with the Chain Automator or any other app in the repo. Copy, do not import.</li>
+  <li>Portable: all state next to the EXE or next to the workflow. Never <code>%APPDATA%</code>.</li>
+  <li>Reuse Settings never carries the connection mode or URL.</li>
+  <li>Scenes always loop; no reset on the strip.</li>
+  <li>The built-in player is for quick review and auto-closes after the last clip. Repeated viewing is the Desktop Video Browser's job.</li>
+  <li>Never hide what a sync or cleanup does: counts and sizes up front, per-file progress, a log line for every action.</li>
+</ul>
+</div>
+<div>
+<h4>UI rules</h4>
+<ul>
+  <li>Use <code>NoScrollComboBox</code> / <code>FilterComboBox</code>, never a bare <code>QComboBox</code>: a wheel over a focused combo must not change a value.</li>
+  <li>Dialogs must fit 1920×1080. Long forms get two columns or tabs (the Settings dialog is tabbed for this reason).</li>
+  <li>State readouts are light text with a coloured ● in front, not tinted text, which sinks into the red theme.</li>
+  <li>Icon-only buttons carry a short text label ("↻ Refresh", "🗑 Delete").</li>
+  <li>Font size changes go in as a per-widget stylesheet rule; the global sheet pins <code>font-size</code> so <code>setFont</code> alone does nothing.</li>
+</ul>
+</div>
+</div>
+<h4>Build and code gotchas</h4>
+<ul>
+  <li>PyInstaller excludes are mandatory with the shared venv. boto3 is <i>not</i> excluded since v2.13.0.</li>
+  <li>Never name a local module after a PyPI package that ships a PyInstaller contrib hook; the build aborts on the hook name clash.</li>
+  <li>The taskbar AppUserModelID is set only when not frozen; the frozen EXE relies on its embedded icon.</li>
+  <li>Deploy keeps every previous EXE and <code>_internal</code> as timestamped backups; never overwrite a <code>.bak</code>, never delete one by script.</li>
+  <li>Thumbnail caches share the Chain Automator's layout (<code>&lt;folder&gt;/thumbnails/&lt;stem&gt;_&lt;crc&gt;.jpg</code> for images, <code>&lt;stem&gt;.jpg</code> for videos) so the two apps can reuse each other's thumbnails. Any folder named <code>thumbnails</code> is skipped by both scanners.</li>
+  <li>Random seeds are drawn from 0 to 2,147,483,647 so the number recorded in history can always be re-entered in the Seed box.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="testing"><span class="num">16</span>Testing</h2>
+<ul>
+  <li><code>test_scenes.py</code>: 14 unittest cases over <code>SceneLibrary</code> with no Qt: render, missing tags, step wrap, sequential loop, 12-videos-on-5-scenes order, single-scene loop, shuffle no-repeat within a pass and a fresh pass after the wrap, delete-current, persistence, name validation, both imports.</li>
+  <li>Qt widgets are checked headlessly with <code>QT_QPA_PLATFORM=offscreen</code>: instantiate the widget, drive it through its public methods, assert on text and library state. The context-menu editor, the grid search and the queue dialog were all verified this way; keep such scripts in the scratch area (<code>D:\AI\Claude\…</code>), not in the repo.</li>
+  <li>For an exact-fit screenshot at 1080p use the <code>windows</code> platform with <code>WA_DontShowOnScreen</code>; the offscreen platform renders a few pixels off.</li>
+  <li><code>runpod_api.py</code> runs from a terminal (<code>python runpod_api.py wake</code>) so pod behaviour can be reproduced without the app.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="timeline"><span class="num">17</span>Version timeline (highlights)</h2>
+<table>
+<thead><tr><th>Version</th><th>What arrived</th></tr></thead>
+<tbody>
+<tr><td>v2.25.0</td><td>Right-click → 🎬 insert a <code>{{tag}}</code>; selected text becomes a scene of the tag</td></tr>
+<tr><td>v2.24.0</td><td>Scenes loop forever; a multi-select walks the scene list one scene per video; Reset removed</td></tr>
+<tr><td>v2.23.0</td><td>Search box on the Image grid (multi-word AND, Ctrl+F / Esc); <code>thumbnails</code> subfolders never listed</td></tr>
+<tr><td>v2.22.x</td><td>Extend tab removed; one-folder build; no re-upload after RunPod 524</td></tr>
+<tr><td>v2.21.x</td><td>🧹 Clean up pod folders; any key stops the alert; queue badges on thumbnails; real seed recorded per result; 2 s arrow seeking in the player</td></tr>
+<tr><td>v2.19–2.20</td><td>Scenes (<code>{{tag}}</code> snippets) with strip, dialog and imports; Space queues the selected thumbnail</td></tr>
+<tr><td>v2.16–2.18</td><td>Per-workflow Library folders and done-hiding; Paste from Clipboard; History favorites file</td></tr>
+<tr><td>v2.13–2.15</td><td>Model check and two-way sync over S3; delete results from the pod after download</td></tr>
+<tr><td>v2.8–2.12</td><td>RunPod pod control: priority chain, zero-GPU check, spend limit, idle stop, keep-trying with alert sound</td></tr>
+<tr><td>v2.0–2.7</td><td>Text → Video tab, AI Rewriter, visible queue with duplicate guard, Clone / New workflow, timing in history</td></tr>
+<tr><td>v1.x</td><td>Image → Video runner, prompt editor from the workflow, LoRA rows, Library, websocket progress</td></tr>
+</tbody>
+</table>
+<p>The full record is <code>CHANGELOG.md</code>; durable rules live in the project memory and README.</p>
+
+<footer>ComfyUI Video Creator Technical Guide · generated from the v2.25.0 source on 2026-12-13 · extra files in <code>Technical_Guide_files/</code> (guide.css, guide.js, icon.png, four SVG diagrams).</footer>
+
+</main>
+</div>
+<button class="toc-top" type="button" title="Back to top">↑ Top</button>
+<script src="Technical_Guide_files/guide.js"></script>
+</body>
+</html>

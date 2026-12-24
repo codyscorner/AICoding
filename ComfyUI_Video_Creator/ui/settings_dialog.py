@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 from config import ConfigManager
 from file_ops import browse_start
 from ui.styles import COLORS
-from ui.widgets import NoScrollComboBox
+from ui.widgets import FilterComboBox, NoScrollComboBox
 from workflow_tools import list_workflows
 
 
@@ -161,33 +161,103 @@ class SettingsDialog(QDialog):
         prompt_tab.addWidget(blank_group)
 
         # ── AI Prompt Rewriter ──────────────────────────────────────────
-        rw_group = QGroupBox("AI Prompt Rewriter (local LM Studio)")
+        import llm_providers as lp
+        rw_group = QGroupBox("AI Prompt Rewriter")
         rwl = QVBoxLayout(rw_group)
-        rwl.setSpacing(10)
-        rw_note = QLabel("Turns a rough scene idea into a correctly-formatted MiniMax H3 prompt "
-                          "using any model already loaded in LM Studio - nothing is uploaded anywhere.")
+        rwl.setSpacing(8)
+        rw_note = QLabel("Turns a rough idea — or a Premise + Style — into a correctly-formatted MiniMax H3 "
+                          "prompt. Local LM Studio keeps everything on this PC; OpenRouter, Gemini and Groq "
+                          "have free models. 👁 = the model can see pictures ('Use picture').")
         rw_note.setWordWrap(True)
         rw_note.setObjectName("status_dim")
         rwl.addWidget(rw_note)
-        self._rewriter_url = self._text_row(rwl, "LM Studio URL:", config.get("rewriter_base_url", ""),
-                                            "http://127.0.0.1:1234/v1")
+
+        # what is being edited, per provider: models from the config, keys from api_keys.json
+        self._rw_models = {k: dict(v) for k, v in (config.get("rewriter_models") or {}).items()
+                           if isinstance(v, dict)}
+        self._rw_models[lp.LOCAL] = {"model": config.get("rewriter_model", "") or "",
+                                     "vision": config.get("rewriter_vision_model", "") or ""}
+        saved_keys = lp.load_keys()
+        self._rw_keys = {pid: saved_keys.get(info["key"], "") for pid, info in lp.PROVIDERS.items() if info["key"]}
+        self._rw_provider = config.get("rewriter_provider", lp.LOCAL) or lp.LOCAL
+        if self._rw_provider not in lp.PROVIDERS:
+            self._rw_provider = lp.LOCAL
+
+        prov_row = QHBoxLayout()
+        prov_row.addWidget(self._label("Provider:"))
+        self._rewriter_provider = NoScrollComboBox()
+        for pid, info in lp.PROVIDERS.items():
+            self._rewriter_provider.addItem(info["label"], pid)
+        prov_row.addWidget(self._rewriter_provider, stretch=1)
+        rwl.addLayout(prov_row)
+        self._rewriter_hint = QLabel("")
+        self._rewriter_hint.setWordWrap(True)
+        self._rewriter_hint.setObjectName("status_dim")
+        rwl.addWidget(self._rewriter_hint)
+
+        self._rw_url_row = QWidget()
+        ur = QHBoxLayout(self._rw_url_row)
+        ur.setContentsMargins(0, 0, 0, 0)
+        ur.addWidget(self._label("LM Studio URL:"))
+        self._rewriter_url = QLineEdit(config.get("rewriter_base_url", "") or "")
+        self._rewriter_url.setPlaceholderText("http://127.0.0.1:1234/v1")
+        ur.addWidget(self._rewriter_url, stretch=1)
+        rwl.addWidget(self._rw_url_row)
+
+        self._rw_key_row = QWidget()
+        kr = QHBoxLayout(self._rw_key_row)
+        kr.setContentsMargins(0, 0, 0, 0)
+        kr.addWidget(self._label("API key:"))
+        self._rewriter_key = QLineEdit()
+        self._rewriter_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._rewriter_key.setPlaceholderText("Paste the key — saved in api_keys.json next to the app, never in the settings file")
+        kr.addWidget(self._rewriter_key, stretch=1)
+        copy_keys = QPushButton("Copy Keys from Other Apps")
+        copy_keys.setObjectName("secondary_btn")
+        copy_keys.setToolTip("Take the OpenRouter / Gemini / Groq / Anthropic keys already saved in "
+                             "Prompt Enhancer and Style Randomizer (only fills keys that are blank here)")
+        copy_keys.clicked.connect(self._copy_sibling_keys)
+        kr.addWidget(copy_keys)
+        rwl.addWidget(self._rw_key_row)
+
         model_row = QHBoxLayout()
         model_row.addWidget(self._label("Model:"))
-        self._rewriter_model = NoScrollComboBox()
-        self._rewriter_model.setEditable(True)
-        saved_model = config.get("rewriter_model", "")
-        if saved_model:
-            self._rewriter_model.addItem(saved_model)
+        self._rewriter_model = FilterComboBox(strict=False, placeholder="Type any part of a model name to filter…")
+        self._rewriter_model.setToolTip("Used for text-only requests (and for pictures too when "
+                                        "Vision model is blank). Type to filter, or type any model id.")
         model_row.addWidget(self._rewriter_model, stretch=1)
-        fetch_btn = QPushButton("Fetch models")
+        self._rw_free_only = QCheckBox("Free models only")
+        self._rw_free_only.setChecked(bool(config.get("openrouter_free_only", False)))
+        self._rw_free_only.setToolTip("List only OpenRouter's :free models (no credit used, but rate limited)")
+        self._rw_free_only.toggled.connect(lambda _v: self._fetch_rewriter_models())
+        model_row.addWidget(self._rw_free_only)
+        fetch_btn = QPushButton("Fetch Models")
         fetch_btn.setObjectName("secondary_btn")
         fetch_btn.clicked.connect(self._fetch_rewriter_models)
         model_row.addWidget(fetch_btn)
         rwl.addLayout(model_row)
+        vis_row = QHBoxLayout()
+        vis_row.addWidget(self._label("Vision model:"))
+        self._rewriter_vision = FilterComboBox(strict=False, placeholder="(blank = use the Model above)")
+        self._rewriter_vision.setToolTip(
+            "Used instead of the Model above whenever 'Use picture' sends the selected image "
+            "along — it has to be able to see pictures (👁 in the list after Fetch Models). "
+            "Leave blank if the Model above can already see images.")
+        vis_row.addWidget(self._rewriter_vision, stretch=1)
+        rwl.addLayout(vis_row)
+        self._rewriter_cost = QLabel("")
+        self._rewriter_cost.setWordWrap(True)
+        self._rewriter_cost.setObjectName("status_dim")
+        rwl.addWidget(self._rewriter_cost)
+        self._rewriter_model.currentTextChanged.connect(lambda _t: self._update_rw_cost())
+        self._rewriter_vision.currentTextChanged.connect(lambda _t: self._update_rw_cost())
         self._rewriter_status = QLabel("")
         self._rewriter_status.setWordWrap(True)
         self._rewriter_status.setObjectName("status_dim")
         rwl.addWidget(self._rewriter_status)
+        self._rewriter_provider.setCurrentIndex(self._rewriter_provider.findData(self._rw_provider))
+        self._show_rw_provider(self._rw_provider)
+        self._rewriter_provider.currentIndexChanged.connect(self._on_rw_provider_changed)
         prompt_tab.addWidget(rw_group)
 
         # ── RunPod pod control ───────────────────────────────────────────
@@ -205,17 +275,18 @@ class SettingsDialog(QDialog):
             "Refreshes with the pod list.")
         pl.addWidget(self._balance_lbl)
 
-        # GPU model outranks the per-pod order, so "all the RTX 6000s, then
-        # the A100s" keeps holding when a pod is rebuilt and its id changes.
-        pl.addWidget(self._caption("GPU priority — every pod on the first card is tried "
-                                   "before any pod on the second:"))
+        # GPU priority sorts the pod list by card when it is changed, and
+        # places new or rebuilt pods; it never locks the pod list into groups.
+        pl.addWidget(self._caption("GPU priority — moving a card here sorts the pod "
+                                   "list below by card:"))
         gpu_row = QHBoxLayout()
         self._gpu_list = QListWidget()
         self._gpu_list.setFixedHeight(72)
         self._gpu_list.setToolTip("Card models on your account, best first.\n"
-                                  "A model that is not listed sorts last — a preference "
-                                  "never excludes hardware.")
-        self._gpu_list.model().rowsMoved.connect(lambda *_: self._rebuild_pod_list())
+                                  "Moving a card re-sorts the pod list by card; after that\n"
+                                  "you can still move any pod anywhere with its own ▲▼.\n"
+                                  "New or rebuilt pods join the pods with the same card.")
+        self._gpu_list.model().rowsMoved.connect(lambda *_: self._sort_pods_by_gpu())
         gpu_row.addWidget(self._gpu_list, stretch=1)
         gpu_btns = QVBoxLayout()
         gpu_btns.setSpacing(2)
@@ -235,9 +306,9 @@ class SettingsDialog(QDialog):
         # Fixed, not minimum: QListWidget asks for 256px by default, which
         # over-commits the column and makes Qt overlap the rows below it.
         self._pod_list.setFixedHeight(196)
-        self._pod_list.setToolTip("The real chain order, GPU priority already applied.\n"
-                                  "▲▼ moves a pod within its own card group.\n"
-                                  "A running pod is used first — nothing to start or wait for.\n"
+        self._pod_list.setToolTip("The real chain order: pods are tried top to bottom.\n"
+                                  "▲▼ moves a pod anywhere in the list.\n"
+                                  "A pod that is already running is still reused before any is started.\n"
                                   "Existing pods only — never created or terminated.\n"
                                   "Double-click a pod to point the RunPod URL at it.")
         self._pod_list.itemDoubleClicked.connect(self._use_pod)
@@ -543,31 +614,146 @@ class SettingsDialog(QDialog):
         if path:
             edit.setText(path)
 
+    # ── AI Prompt Rewriter: provider switching ──────────────────────────
+    VISION_MARK = "  👁"
+    PRICE_SEP = "  · "
+
+    @staticmethod
+    def _model_id(text: str) -> str:
+        # list entries read "<id>  👁  · <price>"; model ids never hold two spaces
+        return (text or "").split("  ")[0].strip()
+
+    def _update_rw_cost(self):
+        """OpenRouter only: what one prompt costs with the chosen models."""
+        import llm_providers as lp
+        if self._rw_provider != "openrouter":
+            self._rewriter_cost.setText("")
+            return
+        text_id = self._model_id(self._rewriter_model.currentText())
+        vis_id = self._model_id(self._rewriter_vision.currentText()) or text_id
+        parts = []
+        for label, mid, img in (("text only", text_id, False), ("with the picture", vis_id, True)):
+            cost = lp.estimate_cost(mid, img) if mid else None
+            if cost is not None:
+                parts.append(f"{label} ≈ {'free' if cost == 0 else f'${cost:.4f}'}")
+        self._rewriter_cost.setText(
+            ("Cost per prompt: " + ",  ".join(parts) + "  (estimate; the H3 guide makes each request ~5-6k tokens)")
+            if parts else "Fetch Models to see prices.")
+
+    def _stash_rw_provider(self):
+        """Keep what is on screen for the provider being left."""
+        pid = self._rw_provider
+        self._rw_models[pid] = {"model": self._model_id(self._rewriter_model.currentText()),
+                                "vision": self._model_id(self._rewriter_vision.currentText())}
+        if pid in self._rw_keys:
+            self._rw_keys[pid] = self._rewriter_key.text().strip()
+
+    def _show_rw_provider(self, pid: str):
+        import llm_providers as lp
+        self._rw_provider = pid
+        info = lp.PROVIDERS[pid]
+        self._rewriter_hint.setText(info["hint"])
+        self._rw_url_row.setVisible(pid == lp.LOCAL)
+        self._rw_key_row.setVisible(pid != lp.LOCAL)
+        self._rw_free_only.setVisible(pid == "openrouter")
+        self._rewriter_key.setText(self._rw_keys.get(pid, ""))
+        pair = self._rw_models.get(pid) or {}
+        for combo, val in ((self._rewriter_model, pair.get("model", "")),
+                           (self._rewriter_vision, pair.get("vision", ""))):
+            combo.clear()
+            if combo is self._rewriter_vision:
+                combo.addItem("")
+            if val:
+                combo.addItem(val)
+            combo.setCurrentText(val)
+        self._rewriter_status.setText("")
+        self._update_rw_cost()
+
+    def _on_rw_provider_changed(self, _idx: int):
+        self._stash_rw_provider()
+        self._show_rw_provider(self._rewriter_provider.currentData())
+
+    def _copy_sibling_keys(self):
+        import llm_providers as lp
+        self._stash_rw_provider()
+        found, sources = lp.keys_from_siblings()
+        filled, dead = [], []
+        for pid, info in lp.PROVIDERS.items():
+            v = found.get(info["key"], "")
+            if not v or self._rw_keys.get(pid):
+                continue
+            if pid == "openrouter":            # the one we can check for free: is it still a live key?
+                try:
+                    lp.openrouter_credits(v)
+                except lp.LLMError:
+                    dead.append(info["label"])
+                    continue
+            self._rw_keys[pid] = v
+            filled.append(info["label"])
+        self._rewriter_key.setText(self._rw_keys.get(self._rw_provider, ""))
+        lines = []
+        if filled:
+            lines.append(f"Copied {', '.join(filled)} from {', '.join(sources)} — saved when you press Save.")
+        if dead:
+            lines.append(f"Skipped the {', '.join(dead)} key in the other apps: it is no longer valid "
+                         "(rejected by the provider). Paste your current key instead.")
+        if not lines:
+            lines.append("No new keys found in Prompt Enhancer or Style Randomizer.")
+        self._rewriter_status.setText("\n".join(lines))
+        self._rewriter_status.setStyleSheet(
+            f"color: {COLORS['success'] if filled and not dead else COLORS['error'] if dead else COLORS['fg_secondary']};")
+
     def _fetch_rewriter_models(self):
-        import prompt_rewriter as pr
+        import llm_providers as lp
+        pid = self._rw_provider
         url = self._rewriter_url.text().strip()
-        if not url:
+        if pid == lp.LOCAL and not url:
             self._rewriter_status.setText("Enter the LM Studio URL first.")
             return
-        self._rewriter_status.setText(f"Fetching models from {url} …")
+        self._rewriter_status.setText(f"Fetching models from {lp.PROVIDERS[pid]['label']} …")
+        self._rewriter_status.setStyleSheet("")
         self._rewriter_status.repaint()
         try:
-            models = pr.list_models(url)
-        except pr.RewriterError as e:
+            models = lp.list_models(pid, api_key=self._rewriter_key.text().strip(), base_url=url,
+                                    free_only=self._rw_free_only.isChecked())
+        except lp.LLMError as e:
             self._rewriter_status.setText(str(e))
             self._rewriter_status.setStyleSheet(f"color: {COLORS['error']};")
             return
-        current = self._rewriter_model.currentText().strip()
-        self._rewriter_model.clear()
-        self._rewriter_model.addItems(models)
-        if current:
-            idx = self._rewriter_model.findText(current)
-            if idx >= 0:
-                self._rewriter_model.setCurrentIndex(idx)
-            else:
-                self._rewriter_model.setEditText(current)
-        self._rewriter_status.setText(f"Found {len(models)} model(s).")
+        if not models:
+            self._rewriter_status.setText("The provider returned no models.")
+            return
+
+        def shown(mid, vision):
+            price = lp.price_text(mid)
+            return mid + (self.VISION_MARK if vision else "") + (self.PRICE_SEP + price if price else "")
+
+        def refill(combo, items, blank):
+            current = self._model_id(combo.currentText())
+            combo.clear()
+            if blank:
+                combo.addItem("")
+            for mid, label, vision in items:
+                combo.addItem(shown(mid, vision))
+                combo.setItemData(combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
+            match = next((shown(m, v) for m, _l, v in items if m == current), current)
+            combo.setCurrentText(match)
+
+        refill(self._rewriter_model, models, False)
+        seeing = [m for m in models if m[2] is not False]
+        refill(self._rewriter_vision, seeing, True)
+        n_vis = sum(1 for m in models if m[2])
+        msg = f"Found {len(models)} model(s)" + (f", {n_vis} can see pictures (👁)." if n_vis else ".")
+        key = self._rewriter_key.text().strip()
+        if pid == "openrouter" and key:
+            try:
+                bought, used = lp.openrouter_credits(key)
+                msg += f"   Credit left: ${bought - used:.2f} (of ${bought:.2f} bought)."
+            except lp.LLMError as e:
+                msg += f"   (Couldn't read the credit: {e})"
+        self._rewriter_status.setText(msg)
         self._rewriter_status.setStyleSheet(f"color: {COLORS['success']};")
+        self._update_rw_cost()
 
     # ── Model check & sync ──────────────────────────────────────────────
 
@@ -691,8 +877,8 @@ class SettingsDialog(QDialog):
     def _rebuild_pod_list(self, select_id: str | None = None):
         """Redraw the pod list as the order the chain will actually use.
 
-        The list is the preview: GPU priority is applied here exactly as
-        wake_first_available applies it, so what you see is what runs.
+        The list is the preview: resolve_order runs here exactly as
+        wake_first_available runs it, so what you see is what runs.
         """
         if not self._pods:
             return
@@ -717,7 +903,26 @@ class SettingsDialog(QDialog):
             return
         self._gpu_list.insertItem(new, self._gpu_list.takeItem(row))
         self._gpu_list.setCurrentRow(new)
-        self._rebuild_pod_list()
+        self._sort_pods_by_gpu()
+
+    def _sort_pods_by_gpu(self):
+        """Changing GPU priority is an explicit 'sort my pods by card': re-sort
+        the pod list by the new card order, keeping the hand order inside each
+        card. The pods can then be moved freely again with ▲▼."""
+        if not self._pods:
+            return
+        import runpod_api
+        current = self._pod_list.currentItem()
+        keep = current.data(Qt.ItemDataRole.UserRole) if current else None
+        order = runpod_api.sort_by_gpu(self._current_pod_order(),
+                                       list(self._pods.values()),
+                                       self._current_gpu_order())
+        self._pod_list.clear()
+        for pid in order:
+            item = QListWidgetItem(pid)
+            item.setData(Qt.ItemDataRole.UserRole, pid)
+            self._pod_list.addItem(item)
+        self._rebuild_pod_list(select_id=keep)
 
     def _test_sound(self):
         import alerts
@@ -748,36 +953,19 @@ class SettingsDialog(QDialog):
         self._pod_status.setStyleSheet(f"color: {COLORS['success']};")
 
     def _move_pod(self, delta: int):
-        """Move a pod within its own GPU group.
+        """Move a pod one row up or down — anywhere in the list.
 
-        Crossing a group boundary is not allowed: GPU priority is the outer
-        key, so a pod dragged across one would simply snap back on the next
-        redraw, which reads as a broken button.
+        No grouping is imposed: the list is the order the chain uses, so any
+        pod may sit above or below any other, whatever card it has.
         """
         row = self._pod_list.currentRow()
         new = row + delta
         if row < 0 or not (0 <= new < self._pod_list.count()):
             return
-        if self._pods:
-            gpu = self._pod_list.item(row).data(Qt.ItemDataRole.UserRole + 1)
-            if self._pod_list.item(new).data(Qt.ItemDataRole.UserRole + 1) != gpu:
-                self._pod_status.setText(
-                    f"{gpu} is a different card — reorder the GPU priority list "
-                    f"above to move a whole group.")
-                self._pod_status.setStyleSheet(f"color: {COLORS['fg_dim']};")
-                return
-
         pod_id = self._pod_list.item(row).data(Qt.ItemDataRole.UserRole)
         self._pod_list.insertItem(new, self._pod_list.takeItem(row))
         self._pod_list.setCurrentRow(new)
-        if not self._pods:
-            return
-        self._rebuild_pod_list(select_id=pod_id)
-        if self._pod_list.currentRow() != new:
-            # resolve_order put it back: a RUNNING pod leads its group, because
-            # using it costs nothing to start and nothing to wait for.
-            self._pod_status.setText("A running pod is always tried first within its group.")
-            self._pod_status.setStyleSheet(f"color: {COLORS['fg_dim']};")
+        self._rebuild_pod_list(select_id=pod_id)     # renumber the rows
 
     def _refresh_pods(self):
         """Fetch the account's pods on a thread, keeping both saved orders."""
@@ -961,8 +1149,19 @@ class SettingsDialog(QDialog):
         c.set("prompt_font_size", int(self._font_spin.value()))
         c.set("image_blank_template", self._blank_image.currentData() or "")
         c.set("text_blank_template", self._blank_text.currentData() or "")
+        import llm_providers as lp
+        self._stash_rw_provider()
+        c.set("rewriter_provider", self._rw_provider)
+        c.set("openrouter_free_only", self._rw_free_only.isChecked())
         c.set("rewriter_base_url", self._rewriter_url.text().strip())
-        c.set("rewriter_model", self._rewriter_model.currentText().strip())
+        local = self._rw_models.get(lp.LOCAL) or {}
+        c.set("rewriter_model", local.get("model", ""))
+        c.set("rewriter_vision_model", local.get("vision", ""))
+        c.set("rewriter_models", {k: v for k, v in self._rw_models.items() if k != lp.LOCAL})
+        try:
+            lp.save_keys({lp.PROVIDERS[pid]["key"]: v for pid, v in self._rw_keys.items()})
+        except OSError as e:
+            QMessageBox.warning(self, "Keys not saved", f"Couldn't write {lp.KEY_FILE_NAME}: {e}")
         c.set("runpod_gpu_order", self._current_gpu_order())
         c.set("runpod_pod_order", self._current_pod_order())
         c.set("runpod_spend_limit", float(self._spend_limit.value()))

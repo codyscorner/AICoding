@@ -96,7 +96,7 @@ class ScenesDialog(QDialog):
         mid.addLayout(row)
         for text, fn in (("📥 Import from Paste…", self._import_paste),
                          ("📂 Import Placeholder data.json…", self._import_placeholder),
-                         ("↺ Reset used marks (this tag)", self._reset_used)):
+                         ("↺ Clear ✓ used marks (this tag)", self._reset_used)):
             b = QPushButton(text)
             b.setObjectName("secondary_btn")
             b.clicked.connect(fn)

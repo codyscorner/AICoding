@@ -1,6 +1,52 @@
 # Changelog — ComfyUI Video Creator
 
-### Unreleased
+### v2.27.0
+- **Create with no server running no longer fails with a 404.** Create now checks that ComfyUI answers before anything is uploaded. If it doesn't, the runs stay in the queue (View Queue, reorder, remove and Clear Queue all work on them) and start by themselves, in order, once there is a server
+- **RunPod mode: the pod launcher starts by itself**, as it does when the app opens. Pods already running are offered first, otherwise your pods are tried in order (no extra "start a pod?" question). **Keep Trying** holds the queue until a pod frees up, and more runs can be added meanwhile. If you close the launcher or the retry window runs out, the runs stay held and **Start Pod** picks them up. **Switch to Local** moves them to local ComfyUI
+- **Local mode: a message says ComfyUI isn't running** and to start it. The app asks every 5 seconds, closes the message and starts the held runs when it is ready
+- **A pod that goes away between queued runs doesn't fail the rest of the queue.** The run that couldn't start goes back to the front and the launcher starts. A pod lost in the middle of a render is not covered by this
+- Quitting with held runs asks first, because the queue is not saved
+- Fix: cancelling the launcher while it waited for ComfyUI on a running pod showed an "Unavailable: cancelled" error
+
+### v2.26.1
+- **OpenRouter lists paid models too, with prices.** Fetch Models now lists every OpenRouter text model (about 370), each with 👁 if it can see pictures and its price, e.g. `google/gemini-3.5-flash  👁  · $1.50 / $9.00 per M tokens`; paid ones use the account's credit. **Free models only** brings back the :free list. `:batch` variants (batch API only) and music/image generators are left out
+- **Type to filter** in the Model and Vision model boxes (any part of the name, e.g. `gemini flash`)
+- **Cost per prompt** under the model boxes, text-only and with the picture (each request carries the ~16k-character H3 guide, so ~5-6k tokens in, ~1k out): about $0.02 a prompt with Gemini 3.5 Flash
+- **Credit left** on the account is shown after Fetch Models
+- **Copy Keys from Other Apps checks an OpenRouter key before copying it.** The key saved in Prompt Enhancer and Style Randomizer is rejected by OpenRouter (401 "User not found"), so it is skipped with a note to paste the current key. A rejected key anywhere now says it was probably deleted or is from another account; a 402 says the credit has run out
+
+### v2.26.0
+- **Premise + Style → a full prompt, looking at the picture.** Ticking 🪄 AI Rewriter now also shows a **Premise** line (what happens, e.g. *they get into a fist fight in the snow*) and a **Style** box, plus **🎬 Write Prompt**, which writes the whole MiniMax H3 prompt (action beats, camera, dialogue, sound) into the prompt box for review. With **👁 Use picture** on, the selected image goes along, so the model sees who is in it and where (Santa on the left, the green creature on the right) and writes about them instead of guessing. The picture is shrunk to 1024 px JPEG before sending
+- **Style presets you can grow.** Ten built-in styles (live-action cinematic, action movie, slapstick, 3D animated, anime, claymation, horror, documentary, music video, 1980s VHS); a style you type is added to the top of the list the first time you use it; **Remove Style** takes one out. Premise, style and both ticks are remembered
+- **Fresh prompt per image.** With several images selected and a premise filled in, **Create** writes a new prompt for *each* image (same premise and style, looking at that image) and queues each one as soon as its prompt is ready, so the first video renders while the next prompt is being written. The button reads *Writing prompt 2/5…* meanwhile and **■ Stop Writing** ends it after the current one; an error (no key, rate limit, model can't see pictures) stops the batch and says why. Untick it to queue every image with the prompt in the box, as before
+- **More AI providers, including free ones.** Settings → AI Prompt Rewriter has a **Provider** choice: LM Studio (local, as before), **OpenRouter** (lists only the free models), **Google Gemini**, **Groq** and **Anthropic**. Each provider keeps its own **Model** and **Vision model** (used when a picture is attached; blank = the Model). **Fetch Models** marks the models that can see pictures with 👁 — LM Studio says which of its models are vision models, OpenRouter reports what each model takes in (music generators such as Lyria are left out). The provider code is a copy of Prompt Enhancer's `providers.py`, extended with picture support (`llm_providers.py`)
+- **API keys stay out of the settings file.** They go in `api_keys.json` next to the app beside the RunPod key (gitignored, never copied with the settings). **Copy Keys from Other Apps** fills blank keys from Prompt Enhancer's and Style Randomizer's saved settings
+- The 🪄 ✨ Rewrite button (rough idea → prompt) also sends the picture when *Use picture* is on, and works with every provider
+
+### v2.25.1
+- **Fix: pods can be moved anywhere in the pod order.** Settings → RunPod's pod list was locked into card groups: ▲ on a pod could not take it past a pod with a different card (e.g. the only RTX 6000 Ada stuck at the bottom under the A100s), and a stopped pod could never go above a running one with the same card. The button silently did nothing. Now ▲▼ move any pod to any row, and the chain tries the pods in exactly that order
+- **GPU priority now sorts instead of locking.** Moving a card in the GPU priority list re-sorts the pod list by card (hand order kept within each card); after that every pod can still be moved freely. GPU priority also decides where a pod the saved order has never seen (new or rebuilt) goes: right after the last pod with the same card
+- A pod that is already running is still reused before any pod is started; it is just no longer pulled to the top of the list
+
+### v2.25.0
+- **Right-click → 🎬 insert a scene tag.** The prompt editor's context menu (Undo / Cut / Copy / Paste…) now ends with a Scenes submenu listing every tag in the library with its scene count. Pick one and `{{tag}}` goes in at the caret — or, with text selected, **replaces the selection**. The selected text is not lost: it is saved as a scene of that tag (skipped if the tag already has one with the same text) and made the current scene, so the prompt still sends exactly what it did before, only now through the marker. **＋ New tag…** asks for a name, creates the tag and does the same, so a shot you just wrote becomes scene 1 of a new tag in one step. Same menu in the ⤢ Expand window
+
+### v2.24.0
+- **Scenes loop and a multi-select walks the scene list.** With **Next scene after each video** (was *Next scene after Create*) on, every queued video takes the scene that is current at that moment and the strip steps on before the next one, so selecting 20 images with 5 scenes for `{{fighting}}` queues them as scenes 1-5, 1-5, 1-5, 1-5 (one select, one Create). A batch used to send the same scene to every selected image and step once afterwards
+- **Never stops at the end.** Once every scene has been used the ✓ marks clear and a new pass starts: *In order* goes from the last scene back to the first; *Shuffle (no repeats)* picks any scene but the one just used and again avoids repeats within the new pass. The *All scenes used* pop-up and the **↺ Reset used** button on the strip are gone (the 🎬 Scenes… dialog keeps **↺ Clear ✓ used marks** for starting a pass over by hand)
+- The log now lists which scene each queued video got, e.g. `Scenes: {{fighting}} used scenes 4, 5, 1, 2 of 5 (looped back to the start); next is 3`
+
+### v2.23.0
+- **Search box on the Image → Video grid.** It sits on the Sort / Show all row and filters the thumbnails by the name shown under them, which includes the subfolder (`Living Room\Kissing_73025_808p.png`). Every word you type must appear somewhere in the name, in any order and any case: `living 808` or `christmas 440`. Filtering waits 150 ms after the last key so thousands of tiles don't re-filter on every letter
+- Works with **Show all** / the finished-source hiding instead of fighting it: one visibility check (`MediaBrowser._mark_processed`) decides each tile, shown only if it matches the search *and* isn't hidden as done. The search keeps applying through Refresh / F5, sort changes and new results; the reselect-after-refresh no longer brings back a tile the search hides
+- A selected tile that the search hides is deselected, so Create / Space can't queue a picture that's off screen
+- Status line adds the match count: `2453 images · 168 done hidden · 42 match "living" · 1 selected`
+- **Ctrl+F** jumps to the search box on the tab you're on (Image grid search, or the Library's filename filter); **Esc** in either box clears it. The search is not saved, so the grid always opens unfiltered
+- **Library filename filter** now uses the same rule: every word must appear, any order (it used to need the exact phrase)
+- **Fix: thumbnail caches in subfolders showed up as images.** The image scan skipped only the top-level `thumbnails` folder, so a subfolder's own cache (e.g. `Beach House\thumbnails\…`, made by the Chain Automator or the video loader) was listed as source pictures. Any folder named `thumbnails` is now skipped, the same as the video scan
+
+### v2.22.1
+- **Model sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before it answers, and its proxy gives up after ~100 s (HTTP 524), throwing the half-joined file away. For a big file (measured: 21 GB, in 8 MB or 90 MB parts) that happens every time, so the old 6 retries re-sent the whole file for nothing. Now a 524/504 on the final step gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (download it on the pod). Other upload errors keep the normal retries. Ported from AI Image Studio v3.3.4
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: ↻ Refresh, 🎲 Random, Browse, 📂 Open, 🗑 Delete, and the video player's ⏸ Pause / ▶ Play, ■ Stop, ⛶ Full screen, ⏮ Prev, ⏭ Next.
 
 ### v2.22.0

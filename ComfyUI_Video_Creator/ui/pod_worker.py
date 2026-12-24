@@ -52,6 +52,8 @@ class PodStartWorker(QThread):
             self.failed.emit(str(e))
             return
         except Exception as e:  # noqa: BLE001
+            if self._cancelled:         # cancelling a wait raises too; not an error
+                return
             self.failed.emit(f"{type(e).__name__}: {e}")
             return
 

@@ -58,6 +58,31 @@ S3_DEFAULTS = {
 
 TRANSFER_RETRY_ATTEMPTS = 6
 TRANSFER_RETRY_BASE_DELAY = 1.0
+# After every byte of a multipart upload is in, RunPod's S3 joins the parts
+# into one file before it answers CompleteMultipartUpload. Its proxy gives up
+# after ~100 s (HTTP 524) and the half-joined file is thrown away. The join
+# time grows with the FILE size, not the part count (a 21 GB file in 8 MB or
+# 90 MB parts failed the same way, 130 s after the last byte; parts over
+# ~100 MB are refused with 413), so re-uploading can never get past it: past
+# roughly 6-7 GB a file has to be put on the pod some other way.
+# (Ported from AI Image Studio v3.3.4.)
+MERGE_TIMEOUT_CODES = ("(524)", "(504)")
+MERGE_GRACE_SECONDS = 60      # look for a late landing before giving up
+MERGE_POLL_SECONDS = 10
+MERGE_TIMEOUT_HELP = (
+    "RunPod's S3 timed out joining the uploaded parts into one file (HTTP 524). "
+    "That happens to every upload of a file this big, so it was not re-sent. "
+    "Put it on the pod directly instead: download it on the pod from its source "
+    "(for a Hugging Face file, the pod's RunPod-Direct downloader or "
+    "`wget`/`hf download` in the pod's terminal) into ComfyUI/models/{folder}/."
+)
+
+
+def is_merge_timeout(exc: BaseException) -> bool:
+    """True for the gateway timeout RunPod answers a big CompleteMultipartUpload
+    with. boto3 wraps it in S3UploadFailedError as text, so match the text."""
+    text = str(exc)
+    return "CompleteMultipartUpload" in text and any(c in text for c in MERGE_TIMEOUT_CODES)
 # The pod's folder listing is reused this long, so queueing twenty runs from
 # a multi-select doesn't list the volume twenty times.
 REMOTE_CACHE_SECONDS = 120
@@ -514,6 +539,20 @@ class TransferWorker(QThread):
     def cancel(self):
         self._cancelled = True
 
+    def _landed(self, store, key: str, size: int, wait_s: float) -> bool:
+        """True once the object is on the pod at full size; polls for up to
+        wait_s seconds (0 = look once), stopping early on Cancel."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                if store.object_size(key) == size:
+                    return True
+            except Exception:  # noqa: BLE001 — 404 until (unless) the merge finishes
+                pass
+            if self._cancelled or time.monotonic() >= deadline:
+                return False
+            time.sleep(min(MERGE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
     def run(self):
         errors: list[tuple[str, str]] = []
         try:
@@ -571,16 +610,24 @@ class TransferWorker(QThread):
                             except OSError:
                                 pass
                         break
+                    merge_timeout = job.direction == "upload" and is_merge_timeout(exc)
                     if job.direction == "upload":
                         # The final CompleteMultipartUpload can time out during
-                        # RunPod's server-side merge even though the object landed.
-                        try:
-                            if store.object_size(key) == job.size:
-                                last_error = None
-                                break
-                        except Exception:  # noqa: BLE001
-                            pass
+                        # RunPod's server-side merge even though the object
+                        # landed (or lands a little later): look before re-sending.
+                        if merge_timeout:
+                            self.log.emit(f"  {job.ref.rel}: the pod timed out joining the upload (524), "
+                                          f"checking for {MERGE_GRACE_SECONDS}s whether it landed anyway...")
+                        if self._landed(store, key, job.size, MERGE_GRACE_SECONDS if merge_timeout else 0):
+                            last_error = None
+                            break
                     last_error = exc
+                    if merge_timeout:
+                        # Re-sending gets the same 524 every time (6 tries of a
+                        # 21 GB file = 126 GB for nothing): stop here and say how.
+                        last_error = RuntimeError(MERGE_TIMEOUT_HELP.format(folder=job.folder))
+                        self.log.emit(f"  {job.ref.rel}: too big for RunPod's S3 upload, not retrying")
+                        break
                     if attempt < TRANSFER_RETRY_ATTEMPTS:
                         delay = TRANSFER_RETRY_BASE_DELAY * (2 ** (attempt - 1))
                         self.log.emit(f"  {job.ref.rel}: attempt {attempt} failed ({type(exc).__name__}), retrying in {delay:.0f}s")

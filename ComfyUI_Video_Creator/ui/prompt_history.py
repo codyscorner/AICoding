@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from ui.scene_tag_edit import SceneTagEdit
 from ui.styles import COLORS
 from ui.widgets import NoScrollComboBox
 
@@ -474,7 +475,7 @@ def find_entry_for_result(workflow_dir: Path, filename: str) -> tuple[Path, dict
 class PromptExpandDialog(QDialog):
     """Large pop-out editor for one prompt field."""
 
-    def __init__(self, title: str, text: str, font: QFont, parent=None):
+    def __init__(self, title: str, text: str, font: QFont, parent=None, scenes=None):
         super().__init__(parent)
         self.setWindowTitle(f"Edit — {title}")
         self.setMinimumSize(900, 600)
@@ -485,8 +486,7 @@ class PromptExpandDialog(QDialog):
         lbl = QLabel(title)
         lbl.setStyleSheet(f"color: {COLORS['accent_hover']}; font-weight: bold; font-size: 12pt;")
         layout.addWidget(lbl)
-        self._edit = QTextEdit()
-        self._edit.setAcceptRichText(False)
+        self._edit = SceneTagEdit(scenes)       # same right-click → 🎬 scene tag menu as the panel
         self._edit.setPlainText(text)
         size = max(font.pointSize() + 1, 11)
         self._edit.setFont(QFont(font.family(), size))

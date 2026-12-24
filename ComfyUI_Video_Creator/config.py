@@ -86,6 +86,18 @@ class ConfigManager:
         # AI prompt rewriter (local LLM via LM Studio's OpenAI-compatible API)
         "rewriter_base_url": "http://127.0.0.1:1970/v1",
         "rewriter_model": "openai/gpt-oss-20b",
+        # lmstudio | openrouter | gemini | groq | anthropic (keys live in api_keys.json)
+        "rewriter_provider": "lmstudio",
+        "rewriter_models": {},                 # cloud provider -> {"model", "vision"}
+        "openrouter_free_only": False,         # list paid models too (with prices)
+        # used instead of rewriter_model when the picture is attached ("" = same model)
+        "rewriter_vision_model": "",
+        # Premise + Style story writer (AI Rewriter); story_styles [] = the built-in presets
+        "story_premise": "",
+        "story_style": "",
+        "story_styles": None,                  # None = the built-in presets
+        "story_use_image": True,
+        "story_per_image": True,
     }
 
     def __init__(self, config_path: Path):
