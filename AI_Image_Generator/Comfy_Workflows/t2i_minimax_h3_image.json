@@ -1,0 +1,50 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {"unet_name": "minimax_h3_image_pruned_int8_convrot.safetensors", "weight_dtype": "default"},
+    "_meta": {"title": "Load Diffusion Model"}
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "type": "minimax", "device": "default"},
+    "_meta": {"title": "Load CLIP"}
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {"vae_name": "minimax_h3_image_vae_fp16.safetensors"},
+    "_meta": {"title": "Load VAE"}
+  },
+  "4": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {"value": "A red ceramic teapot on a wooden table by a sunny window, steam rising, soft morning light, photographic detail."},
+    "_meta": {"title": "Positive Prompt"}
+  },
+  "5": {
+    "class_type": "MiniMaxH3ImageConditioning",
+    "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": ["4", 0], "width": 2048, "height": 2048},
+    "_meta": {"title": "MiniMax H3 Image Conditioning"}
+  },
+  "6": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {"conditioning": ["5", 0]},
+    "_meta": {"title": "ConditioningZeroOut"}
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["5", 1],
+      "seed": 42, "steps": 6, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0
+    },
+    "_meta": {"title": "KSampler"}
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["7", 0], "vae": ["3", 0]},
+    "_meta": {"title": "VAE Decode"}
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {"images": ["8", 0], "filename_prefix": "t2i_minimax_h3"},
+    "_meta": {"title": "Save Image"}
+  }
+}

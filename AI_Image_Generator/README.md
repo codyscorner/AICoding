@@ -1,13 +1,13 @@
 # AI Image Studio
 
-**Version:** 3.3.2 | **Status:** Active | **Language:** Python
+**Version:** 3.3.3 | **Status:** Active | **Language:** Python
 
 A four-tab PyQt6 desktop application for AI image generation via ComfyUI (local or a RunPod pod the app starts and stops itself). Built mainly for multi-reference images: Scene Composer feeds up to four reference images to Flux.2 Dev for character-consistent scenes.
 
 ## Tabs
 
 - **Text to Image**: Text-to-image generation using any ComfyUI `t2i_*.json` workflow. Supports size presets (512×512 through Super UltraWide), steps, seed, output folder, and a batch queue for running multiple prompts unattended.
-- **Scene Composer**: Multi-reference-image composition. Drop up to 4 reference images, describe the scene (refer to them as "image 1", "image 2"… in slot order, gaps skipped), and a ComfyUI `edit_*.json` workflow blends them together. Default: **Flux.2 Dev multi-reference** (`edit_flux2_dev_multiref.json`, 28 steps; `_turbo` = Turbo LoRA, 8 steps). Empty slots are cut out of the workflow automatically.
+- **Scene Composer**: Multi-reference-image composition. Drop up to 4 reference images, describe the scene (refer to them as "image 1", "image 2"… in slot order, gaps skipped), and a ComfyUI `edit_*.json` workflow blends them together. Default: **Flux.2 Dev multi-reference** (`edit_flux2_dev_multiref.json`, 28 steps; `_turbo` = Turbo LoRA, 8 steps). Empty slots are cut out of the workflow automatically. **MiniMax H3 Image** (`edit_minimax_h3_image*.json`, 1–4 pictures, 6 steps) refers to them as `<Picture 1>`, `<Picture 2>`… and scales them itself.
 - **Variations**: Img2img — feed any image back in with a strength (denoise) slider and optional prompt using an `i2i_*.json` workflow. Low strength = subtle variation, high = mostly new image.
 - **Library**: Scrollable thumbnail grid of all generated images from all output folders. Preview, favorite (★), filename filter + favorites-only filter, prompt recall, A/B compare, send-to-Variations, delete, open folder. Auto-refreshes on tab switch.
 
@@ -60,8 +60,8 @@ AI_Image_Generator/
 │   ├── settings_dialog.py      — Settings: Server / RunPod / Models (copied from Style Randomizer)
 │   └── styles.py               — purple theme colours + the copied modules' style rules
 ├── Comfy_Workflows/            — ComfyUI workflow JSON files (API format)
-│   ├── t2i_*.json              — Text-to-Image workflows (flux1dev, flux2_dev, flux2_dev_turbo)
-│   ├── edit_*.json             — Scene Composer workflows (flux2_dev_multiref[_turbo], qwen_image_edit_2509)
+│   ├── t2i_*.json              — Text-to-Image workflows (flux1dev, flux2_dev, flux2_dev_turbo, minimax_h3_image)
+│   ├── edit_*.json             — Scene Composer workflows (flux2_dev_multiref[_turbo], qwen_image_edit_2509, minimax_h3_image[_2ref|_3ref|_4ref])
 │   └── i2i_*.json              — Variations (img2img) workflows (none yet)
 ├── dropped_images/             — Drag-and-drop input staging (with archive/ subfolder)
 ├── upload_temp/                — Upload staging for the ComfyUI API
@@ -84,12 +84,16 @@ AI_Image_Generator/
 Build with the repo `.venv` (it has boto3), using the spec (excludes torch/tf from the shared venv):
 
 ```bash
-P:\AI\AICoding\.venv\Scripts\python.exe -m PyInstaller --noconfirm "AI Image Studio.spec"
+P:\AI\VideCoding\.venv\Scripts\python.exe -m PyInstaller --noconfirm "AI Image Studio.spec"
 ```
 
 Deploy: copy `dist\AI Image Studio.exe` and `Comfy_Workflows\` to `P:\Apps\AICoded\AI Image Studio\`. Never overwrite the `settings.json`, `api_keys.json` or `generation_history.json` already there. EXE is ~130 MB.
 
 ## Changelog
+
+### v3.3.3 — 2026-12-04
+- **MiniMax H3 Image**: `t2i_minimax_h3_image.json` and `edit_minimax_h3_image[_2ref|_3ref|_4ref].json` (int8 pruned DiT, nvfp4 Qwen3-VL encoder, 6 steps). `MiniMaxH3ImageConditioning` is a size node (32-px grid), so the presets reach it and reference pictures go up unresized; its `images.image_N` inputs are optional, so empty slots are pruned cleanly
+- Icon-only buttons now carry a short text label (↻ Reload, 🎲 Random, Browse, ✕ Remove / Clear, 🗑 Clear, ↻ Refresh)
 
 ### v3.3.2 — 2026-10-18
 - **Fix: the model upload/download progress was wrong for any file over 2 GB.** The progress signal carried the byte counts through a 32-bit integer, so an 18.03 GB upload showed "-1911 MB of 855 MB" and a bar stuck near 99%. The counts now arrive intact: real sizes ("9.02 GB of 18.03 GB"), a bar that matches, and a sensible MB/s and time left. The transfer itself was never affected - only the dialog

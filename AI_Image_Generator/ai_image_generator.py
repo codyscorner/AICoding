@@ -1,4 +1,4 @@
-"""AI Image Studio v3.3.0"""
+"""AI Image Studio v3.3.3"""
 
 import json
 import shutil
@@ -30,7 +30,7 @@ from ui.styles import (
     COLORS, POD_QSS,
 )
 
-VERSION = "3.3.2"
+VERSION = "3.3.3"
 
 # Next to the EXE, not Path(__file__): in a one-file build that is the temp
 # extraction folder, so settings, history and workflows vanished on exit.
@@ -298,7 +298,10 @@ def _set_prompt(workflow: dict, prompt: str):
 # Flux2Scheduler twin must be given the same snapped numbers or the noise
 # schedule is computed for a slightly different image than the one sampled.
 _SIZE_NODES = {"EmptySD3LatentImage": 1, "EmptyLatentImage": 1,
-               "EmptyFlux2LatentImage": 16, "Flux2Scheduler": 16}
+               "EmptyFlux2LatentImage": 16, "Flux2Scheduler": 16,
+               # MiniMax H3 Image: the conditioning node makes the latent itself
+               # (32-px canvas grid) and scales its reference pictures on its own.
+               "MiniMaxH3ImageConditioning": 32}
 # Nodes with a "steps" widget: classic KSampler, or the scheduler that feeds
 # SamplerCustomAdvanced in Flux.2-style graphs.
 _STEPS_NODES = ("KSampler", "Flux2Scheduler", "BasicScheduler")
@@ -389,6 +392,8 @@ def _patch_workflow_i2i(workflow: dict, prompt: str, seed: int, steps: int,
 _OPTIONAL_INPUTS = {
     "ReferenceLatent": {"latent"},                                # Flux.2 / Kontext reference chain
     "TextEncodeQwenImageEditPlus": {"image1", "image2", "image3"},
+    # MiniMax H3 Image: <Picture n> slots; with none left it is plain text-to-image.
+    "MiniMaxH3ImageConditioning": {f"images.image_{i}" for i in range(1, 5)},
 }
 _OUTPUT_NODES = ("SaveImage", "PreviewImage")
 

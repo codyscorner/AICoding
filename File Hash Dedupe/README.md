@@ -9,9 +9,11 @@ A desktop application that finds and removes duplicate files based on content ha
 - **Fast Parallel Hashing**: Configurable parallel workers for high-speed file hashing
 - **Content-Based Detection**: Identifies duplicates by file content, not just filename
 - **Two Dedupe Modes**: Move duplicates to a `Dupes` subfolder, or permanently delete them
-- **Recursive Scanning**: Option to scan subdirectories
+- **Recursive Scanning**: Option to scan subdirectories (recycle bins and System Volume Information always skipped)
+- **File Types**: dedupe only Images, Videos, Data... (presets shared with Burn List Creator / FolderSync / File Copy Move Manager) plus custom masks
+- **Maximum File Size**: skip files larger than a set size (default 100 MB) so big model files are never hashed
 - **Progress Tracking**: Real-time progress bar and status log
-- **Cancellable**: Cancel mid-run at any time
+- **Cancellable + Resumable**: cancel at any time (or close / crash); the next run continues from the step it reached
 
 ## Usage
 
@@ -41,6 +43,27 @@ pyinstaller FileHashDedupe.spec --clean --noconfirm
 ```
 
 ## Version History
+
+### v1.5.1
+- **Read-only files**: Windows refuses to delete a file with the read-only attribute ("Access is denied", WinError 5) even when nothing has it open - common on copies from CDs / old backup disks. New option "Clear read-only flag" (next to Permanently delete) removes the flag just before each duplicate is deleted; no admin rights needed for files you own. The scan checks the duplicate groups and the review screen says how many of the files to delete are read-only. Moving to Dupes was never affected (a same-drive move is a rename)
+- **Resume after cancel / crash**: the run in progress and the step it reached (listing, hashing, review, applying) are kept in the database (schema v3: `listing`, `walk_queue`, `job` tables). Listing is checkpointed every few seconds, hashes every 500 files, and moved/deleted files leave the cache in batches. Find Duplicates on the same folder(s) continues from that step instead of starting over; at launch the app offers Resume / Not Now / Discard
+- **Safety when applying**: a duplicate is only moved/deleted if its size and modified time still match the scan and its kept copy still exists; otherwise it is skipped and logged
+- 10 new tests (33 total)
+
+### v1.5.0
+- New File Types box: tick Images / Videos / Audio / Documents / Data / Archives / Code (the same presets as Burn List Creator, FolderSync and File Copy Move Manager, in `filetypes.py`) and/or type extra masks (`*.psd, blend`). Only those types are hashed and deduped - AI model files and anything else unticked are ignored. Nothing ticked = every type, as before
+- The type filter is a SQL function (`type_ok(path)`) in the same queries as the size limit, so switching types never throws away cached hashes
+- "Which files need hashing" query rewritten with two narrow temp tables: ~16 s -> ~2 s on a million-file drive
+- Status log reports how many files were ignored for type and for size
+
+### v1.4.2
+- Recycle bins (`$RECYCLE.BIN`, `RECYCLER`) and `System Volume Information` are never scanned; rows already in the hash cache from those folders are removed when the database opens (schema v2)
+- New option "Skip files larger than ___ MB" (on, 100 MB by default): bigger files (models, .safetensors, disk images) are not hashed and never moved or deleted. The limit is applied in the SQL queries, so those files stay listed and any cached hashes for them are kept for when the limit is raised
+- Status log reports how many files were ignored for size
+
+### v1.4.1
+- Options rows no longer overlap or clip at 125-150% Windows display scaling: the window's minimum height now comes from its layout instead of a hard-coded 760 px, so it can't be shrunk below what the controls need
+- More space between Options rows (16 px) and a taller Clear Cache button
 
 ### v1.4.0
 - Scan rewritten on SQLite (`hash_db.py`): pass 1 lists every file (one row per full path), the size pre-filter runs as a SQL query, pass 2 hashes only candidates without a cached hash, and duplicates are picked with `ROW_NUMBER()` - rank 1 kept, rank > 1 removed
