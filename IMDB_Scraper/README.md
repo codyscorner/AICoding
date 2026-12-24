@@ -9,11 +9,13 @@ Downloads all gallery photos from any IMDB title or actor/actress page into orga
 - Auto-names the download subfolder from the title/person name
 - Files named `<Title>_0001.jpg` to avoid conflicts when copying across folders
 - Scrolls gallery to load all lazy-loaded images (bypasses the ~72 image limit)
-- Optional full-resolution mode: visits each photo's mediaviewer page for the largest available image (slower)
+- Always saves the original-size photo, taken straight from the gallery page
+- Opens a visible browser window; if IMDB asks "confirm you are human", you answer it there and the download carries on
+- Slow on purpose: at least 5 seconds between page loads, scrolls and photo downloads
 - Skips already-downloaded files on re-run
 - Automatic retry with exponential backoff on network failure for each image download
 - Writes `manifest.csv` and `manifest.json` per subfolder listing every image's filename, source URL, caption, and status
-- Persistent settings saved between sessions: root folder, full-resolution default, window size
+- Persistent settings saved between sessions: root folder, window size (the browser profile is kept in `browser_profile/` next to the app)
 - Clickable folder link opens Explorer when download completes
 - Search IMDB by movie/show/actor name (no URL needed) — uses IMDB's public autocomplete API, results flagged with 📷 when IMDB has poster art for them; double-click a result to add its URL to the queue
 
@@ -62,6 +64,13 @@ Root Folder/
 ```
 
 ## Changelog
+
+### v1.2.9
+- Fixed galleries returning "0 images" (e.g. Best Friends Whenever). IMDB now answers hidden browsers with a "Let's confirm you are human" page. The app opens a visible, undisguised browser window, tells you when IMDB is asking, waits up to 5 minutes for you to finish it (a Begin button, then a picture puzzle), then continues. The browser profile is kept so the check may not be needed every time.
+- If the check is not completed, the whole queue stops instead of asking IMDB again.
+- Removed the "full-resolution" option. It opened every photo's own page under a second apart and saved a copy resized to exactly 1000 px wide. The gallery address already gives the original, so that is now always used, with no extra page visits.
+- Every wait between page loads, scrolls, photo downloads and retries is now at least 5 seconds. Cancel works during waits.
+- An empty result now says "Nothing downloaded" instead of "Complete", and an error on one URL no longer re-enables Download while the queue is still running.
 
 ### v1.2.8
 - The window, dialogs and taskbar now use the app icon (previously only the EXE file had it): app-wide `setWindowIcon` plus its own `AppUserModelID`, so Windows stops grouping it under python.exe. The icon is bundled into the EXE and loaded from PyInstaller's unpack folder.
