@@ -400,7 +400,7 @@ class FileDeduplicator:
                 counts = hash_db.apply_listing(conn)
                 if recursive:
                     for folder, _ in folders:
-                        hash_db.prune_folder(conn, os.path.abspath(folder))
+                        hash_db.prune_folder(conn, os.path.abspath(folder), DUPES_DIR)
                 self._log_status(f"Database: {counts['new']:,} new, {counts['changed']:,} changed, "
                                  f"{counts['unchanged']:,} unchanged file(s)")
                 hash_db.set_phase(conn, "hashing")
@@ -539,6 +539,10 @@ class FileDeduplicator:
         moved_count = 0
         cleared_count = 0
         changed_count = 0
+        surplus_count = 0
+        dupes_held: set = set()                        # hashes that already have a copy in Dupes
+        dupes_state: dict = {}                         # lazy view of what Dupes already holds
+        moved_ids: List[Tuple[int, str]] = []          # (file_id, new path): the cache row follows the file
         gone_ids: List[int] = []
         primary_ok: Dict[str, bool] = {}
         conn = hash_db.connect(self.db_path)
@@ -587,17 +591,32 @@ class FileDeduplicator:
                         cleared_count += 1
                     os.unlink(long_path(entry.path))
                     results.append(DedupeResult(entry.path, None, file_hash, True, False, True))
+                elif file_hash in dupes_held or self._dupes_has_hash(
+                        conn, dupes_folder, dupes_state, file_hash, entry.size, scan_result.algorithm):
+                    # Dupes already holds a copy of this content: one is enough, drop the extra
+                    if is_read_only(entry.path):
+                        os.chmod(long_path(entry.path), stat.S_IWRITE)
+                    os.unlink(long_path(entry.path))
+                    surplus_count += 1
+                    dupes_held.add(file_hash)
+                    self._log_status(f"Removed extra copy: {filename} (Dupes already has one)")
+                    results.append(DedupeResult(entry.path, None, file_hash, True, False, True))
                 else:
                     dest_path = self._get_unique_dest_path(dupes_folder, filename)
                     shutil.move(long_path(entry.path), long_path(dest_path))
+                    dupes_held.add(file_hash)
                     self._log_status(f"Moved: {filename} (dup of {primary_name})")
                     results.append(DedupeResult(entry.path, dest_path, file_hash, True, False, True))
                 moved_count += 1
                 if entry.file_id is not None:
-                    gone_ids.append(entry.file_id)
-                    if len(gone_ids) >= hash_db.BATCH:     # crash-safe: moved files leave the cache as we go
+                    if results[-1].dest_path:              # moved into Dupes: keep its hash, new path
+                        moved_ids.append((entry.file_id, results[-1].dest_path))
+                    else:                                  # deleted: gone from the cache
+                        gone_ids.append(entry.file_id)
+                    if len(gone_ids) + len(moved_ids) >= hash_db.BATCH:     # crash-safe: update as we go
                         hash_db.forget(conn, gone_ids)
-                        gone_ids = []
+                        hash_db.repoint(conn, moved_ids)
+                        gone_ids, moved_ids = [], []
             except Exception as e:
                 if permanent_delete and isinstance(e, PermissionError) and is_read_only(entry.path):
                     e = PermissionError(f"file is read-only - tick 'Clear read-only flag' to delete it ({entry.path})")
@@ -607,6 +626,8 @@ class FileDeduplicator:
         try:
             if gone_ids:                               # those paths no longer exist: drop their cache rows
                 hash_db.forget(conn, gone_ids)
+            if moved_ids:
+                hash_db.repoint(conn, moved_ids)
             if not self._cancelled():
                 hash_db.clear_job(conn)                # finished: nothing left to resume
         finally:
@@ -614,6 +635,9 @@ class FileDeduplicator:
         if changed_count:
             self._log_status(f"{changed_count:,} file(s) skipped because they changed or their kept copy is gone")
 
+        if surplus_count:
+            self._log_status(f"{surplus_count:,} extra copy(ies) deleted instead of moved - "
+                             f"Dupes keeps only one file per content")
         if cleared_count:
             self._log_status(f"Cleared the read-only flag on {cleared_count:,} file(s) before deleting")
         action_past = "deleted" if permanent_delete else "moved"
@@ -630,6 +654,47 @@ class FileDeduplicator:
             )
 
         return results, scan_result.total_files, scan_result.unique_count, moved_count
+
+    def _dupes_has_hash(self, conn, dupes_folder: str, state: dict, file_hash: str, size: int,
+                        algorithm: str) -> bool:
+        """True if the Dupes folder already holds a file with this content (e.g. from an earlier run).
+        1) Cache lookup: files moved to Dupes keep their cached hash, so this reads no files.
+        2) Disk fallback for Dupes files the cache has never seen (made by older versions): only
+           same-size ones are hashed, each once, and the result is cached for next time."""
+        if not state:
+            known = {os.path.normcase(r["path"]): r
+                     for r in hash_db.under_folder(conn, dupes_folder, algorithm)}
+            by_hash = set()
+            unknown: Dict[int, Dict[str, tuple]] = {}      # size -> {path: (digest or None, mtime)}
+            try:
+                with os.scandir(long_path(dupes_folder)) as it:
+                    for de in it:
+                        if not de.is_file(follow_symlinks=False):
+                            continue
+                        path = os.path.join(dupes_folder, de.name)
+                        st = de.stat()
+                        r = known.get(os.path.normcase(path))
+                        if r is not None and r["size"] == st.st_size and r["mtime"] == st.st_mtime:
+                            by_hash.add((r["hash"], st.st_size))
+                        else:
+                            unknown.setdefault(st.st_size, {})[path] = (None, st.st_mtime)
+            except OSError:
+                pass
+            state.update(by_hash=by_hash, unknown=unknown)
+        if (file_hash, size) in state["by_hash"]:
+            return True
+        files = state["unknown"].get(size, {})
+        for path, (digest, mtime) in list(files.items()):
+            if digest is None:
+                try:
+                    digest = _compute_file_hash(path, algorithm, self._cancelled)
+                    hash_db.cache_file(conn, path, size, mtime, algorithm, digest)
+                except (OSError, _Cancelled):
+                    digest = ""
+                files[path] = (digest, mtime)
+            if digest == file_hash:
+                return True
+        return False
 
     def _get_unique_dest_path(self, dest_folder: str, filename: str) -> str:
         dest_path = os.path.join(dest_folder, filename)

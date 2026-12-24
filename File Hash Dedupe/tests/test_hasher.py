@@ -63,7 +63,8 @@ def test_single_folder_ranks_and_moves(tmp_path, dd):
     results, total, unique, moved = dd.execute(res, str(src))
     assert moved == 2
     assert (src / "a.txt").exists() and not (src / "b.txt").exists()
-    assert sorted(os.listdir(src / "Dupes")) == ["b.txt", "c.txt"]
+    assert sorted(os.listdir(src / "Dupes")) == ["b.txt"]          # one copy per hash; c.txt deleted
+    assert not (src / "sub" / "deeper" / "c.txt").exists()
     assert (src / "samesize.txt").exists() and (src / "unique.txt").exists()
 
 
@@ -128,11 +129,11 @@ def test_execute_forgets_moved_rows_and_prune_drops_deleted(tmp_path, dd):
     res = dd.scan(str(src))
     assert dd.cache_stats()["files"] == 5
     dd.execute(res, str(src))
-    assert dd.cache_stats()["files"] == 3           # moved b.txt, c.txt forgotten
+    assert dd.cache_stats()["files"] == 4           # c.txt deleted -> forgotten; b.txt moved to Dupes keeps its row
 
     (src / "unique.txt").unlink()                   # deleted outside the app
     dd.scan(str(src))
-    assert dd.cache_stats()["files"] == 2           # pruned on the next recursive scan
+    assert dd.cache_stats()["files"] == 3           # unique.txt pruned; the Dupes row is kept
 
 
 def test_permanent_delete(tmp_path, dd):
@@ -175,7 +176,7 @@ def test_compare_removes_only_target_matches(tmp_path, dd):
     _, _, _, moved = dd.execute_compare(res, str(b))
     assert moved == 2
     assert sorted(p.name for p in a.iterdir()) == ["copy_of_x.bin", "x.bin", "y.bin"]
-    assert sorted(os.listdir(b / "Dupes")) == ["x1.bin", "x2.bin"]
+    assert sorted(os.listdir(b / "Dupes")) == ["x2.bin"]          # one copy per hash
     assert (b / "w1.bin").exists() and (b / "w2.bin").exists() and (b / "z.bin").exists()
 
 
@@ -492,7 +493,7 @@ def test_resume_after_cancel_while_applying(tmp_path, db, scandirs, hash_calls):
     _, _, _, moved2 = FileDeduplicator(db).execute(res, str(src))
     assert moved + moved2 == 15
     assert FileDeduplicator(db).pending_job() is None    # finished: nothing to resume
-    assert len(os.listdir(src / "Dupes")) == 15
+    assert len(os.listdir(src / "Dupes")) == 3          # one copy per hash (3 groups)
 
 
 def test_resume_ignored_for_a_different_folder(tmp_path, db):
@@ -533,3 +534,51 @@ def test_review_cancel_and_clear_cache_end_the_job(tmp_path, dd):
     dd.scan(str(src), resume=True)
     dd.clear_cache()
     assert dd.pending_job() is None
+
+
+def test_dupes_folder_keeps_one_copy_per_hash(tmp_path, dd):
+    src = tmp_path / "src"
+    src.mkdir()
+    for n in ("a1.txt", "a2.txt", "a3.txt"):
+        (src / n).write_bytes(b"same content")
+    (src / "b1.txt").write_bytes(b"other")
+    (src / "b2.txt").write_bytes(b"other")
+    res = dd.scan(str(src), recursive=True)
+    dd.execute(res, str(src))
+    dupes = sorted(p.name for p in (src / "Dupes").iterdir())
+    assert len(dupes) == 2                              # one per hash, not three
+    # a later run must not add another copy of content Dupes already holds
+    (src / "a4.txt").write_bytes(b"same content")
+    (src / "a5.txt").write_bytes(b"same content")
+    res = dd.scan(str(src), recursive=True)
+    dd.execute(res, str(src))
+    assert len(list((src / "Dupes").iterdir())) == 2
+    assert sum(1 for p in src.iterdir() if p.is_file()) == 2
+
+
+def test_later_run_finds_dupes_content_from_cache_without_reading(tmp_path, dd, hash_calls):
+    src = tmp_path / "src"
+    _write(src / "a1.txt", b"same content")
+    _write(src / "a2.txt", b"same content")
+    dd.execute(dd.scan(str(src)), str(src))                 # a2 -> Dupes, its hash follows it
+    _write(src / "a3.txt", b"same content")
+    res = dd.scan(str(src))
+    hash_calls.clear()
+    dd.execute(res, str(src))
+    assert hash_calls == []                                  # answered from the cache, no file read
+    assert [p.name for p in (src / "Dupes").iterdir()] == ["a2.txt"]
+    assert not (src / "a3.txt").exists()
+
+
+def test_clean_existing_dupes_folder_keeps_one_per_hash(tmp_path, dd):
+    dupes = tmp_path / "src" / "Dupes"
+    for n in ("x1.bin", "x2.bin", "x3.bin"):
+        _write(dupes / n, b"xxxx")
+    _write(dupes / "y1.bin", b"yyyyy")
+    _write(dupes / "y2.bin", b"yyyyy")
+    _write(dupes / "z.bin", b"zzzzzz")
+    res = dd.scan(str(dupes), recursive=True)
+    _, _, _, removed = dd.execute(res, str(dupes), permanent_delete=True)
+    assert removed == 3
+    assert sorted(p.name for p in dupes.iterdir()) == ["x1.bin", "y1.bin", "z.bin"]
+    assert not (dupes / "Dupes").exists()

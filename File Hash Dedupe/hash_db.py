@@ -210,14 +210,18 @@ def clear_job(conn) -> None:
     conn.commit()
 
 
-def prune_folder(conn, folder: str) -> int:
+def prune_folder(conn, folder: str, keep_subdir: str = "") -> int:
     """After a complete recursive listing of `folder`: forget rows under it that were not
-    listed (the file is gone). Keeps the cache from growing forever."""
+    listed (the file is gone). Keeps the cache from growing forever. Rows under
+    folder/keep_subdir (the Dupes folder, which the walk skips) are left alone so the hashes
+    of files moved there stay cached."""
     prefix = folder if folder.endswith(os.sep) else folder + os.sep
+    keep = prefix + keep_subdir + os.sep if keep_subdir else "\0"
     cur = conn.execute("""
         DELETE FROM files
         WHERE substr(path, 1, ?) = ? COLLATE NOCASE
-          AND id NOT IN (SELECT file_id FROM run_files)""", (len(prefix), prefix))
+          AND substr(path, 1, ?) <> ? COLLATE NOCASE
+          AND id NOT IN (SELECT file_id FROM run_files)""", (len(prefix), prefix, len(keep), keep))
     conn.commit()
     return cur.rowcount
 
@@ -316,6 +320,35 @@ def forget(conn, file_ids) -> None:
     ids = [(i,) for i in file_ids]
     for i in range(0, len(ids), BATCH):
         conn.executemany("DELETE FROM files WHERE id = ?", ids[i:i + BATCH])
+    conn.commit()
+
+
+def repoint(conn, moves) -> None:
+    """Files moved into the Dupes folder: [(file_id, new_path)]. The row keeps its id, so its
+    cached hash follows the file and a later run can find it with a lookup instead of a read."""
+    for file_id, new_path in moves:
+        conn.execute("DELETE FROM files WHERE path = ? AND id <> ?", (new_path, file_id))
+        conn.execute("UPDATE files SET path = ? WHERE id = ?", (new_path, file_id))
+        conn.execute("DELETE FROM run_files WHERE file_id = ?", (file_id,))   # no longer part of the scanned set
+    conn.commit()
+
+
+def under_folder(conn, folder: str, algo: str):
+    """Cached rows under `folder` that have a hash for `algo`: id, path, size, mtime, hash."""
+    prefix = folder if folder.endswith(os.sep) else folder + os.sep
+    return conn.execute("""
+        SELECT f.id, f.path, f.size, f.mtime, h.hash
+        FROM files f JOIN hashes h ON h.file_id = f.id AND h.algo = ?
+        WHERE substr(f.path, 1, ?) = ? COLLATE NOCASE""", (algo, len(prefix), prefix)).fetchall()
+
+
+def cache_file(conn, path: str, size: int, mtime: float, algo: str, digest: str) -> None:
+    """Record a file (and its hash) that was hashed outside a scan, e.g. one found in Dupes."""
+    conn.execute("""INSERT INTO files(path, size, mtime) VALUES (?,?,?)
+                    ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime""",
+                 (path, size, mtime))
+    file_id = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()[0]
+    save_hash(conn, file_id, algo, digest)
     conn.commit()
 
 
