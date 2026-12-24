@@ -1,5 +1,24 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.2.0
+One queue on several pods at once. Tested against pretend pods; not yet run on real ones.
+- **Several pods share one queue.** Each pod takes the next run as soon as it is free, so faster pods do more. Work starts on the first pod that is ready, without waiting for the others
+- **Max servers**, in the header and in the pods dialog. That many pods are started at the same time, in your pod order. If you ask for 4 and 2 are available, it runs on the 2. **Add Pods** looks for more later
+- **A line per pod** under the header: checkbox, card, what it is doing, the video, progress, cost, **Cancel** and **Stop**
+- **The checkbox decides whether a pod takes runs.** Every pod is ticked by default. Untick one and it finishes its video, then takes no more; it keeps running for whatever else you need it for, and neither the idle stop nor a spend limit touches it. Tick it to put it back to work. With no pod ticked the queue waits and says so
+- **Stop on a busy pod asks**: after this video, or now. Stopped now, its video goes back to the front of the queue
+- **Total spend limit** for all pods together (Settings → RunPod, next to the limit per pod; off by default). At the limit no new runs start and each pod stops after its video
+- **Idle stop works per pod**: a pod with nothing left to do stops on its own while the others are still busy
+- **A broken pod can't eat the queue.** After two failed runs in a row a pod waits until another pod has shown whether the runs work. If they do, the broken pod is unticked and its failed runs go back in the queue
+- **Pods already running are offered with a tick each** at launch and in Add Pods. One that isn't ticked is never touched
+- **On quit you tick which pods to stop.** Unticked pods are left running by default. A pod that was still starting is stopped
+- **Fix: a pod could be left billing after a failed start.** If RunPod's connection dropped, or it answered "too many requests", right after a start was accepted, the pod was forgotten while it came up. Now it is always stopped again, with more than one try, and you are told if that fails. A single lost status check no longer gives up on the pod
+- **Fix: an error inside the app no longer closes it.** It is written to `video_creator_errors.log` and the app carries on, so pods aren't left running with nothing watching them
+- **Fix: a rare crash** when a model check, a model copy, per-image prompt writing or the pod list in Settings finished
+- Failed runs are collected in one box instead of a pop-up each
+- The window needs at least 1280 × 940 (was 860), to fit the pod lines on a 1080p screen
+- Tests: `test_multi_server.py` drives the real window against a pretend RunPod with several pods
+
 ### v0.1.0
 First version, copied from ComfyUI Video Creator v2.27.0. It still uses one server at a time; this version gives it its own identity and makes runs safe to do in parallel.
 - **Its own app.** Name, EXE (`ComfyUI_Video_Creator_Multi.exe`), install folder and taskbar identity are separate from Video Creator's, so building or running one never touches the other. On the pod volume it uses `VideoCreatorMulti/`, so **Clean up pod folders** in either app can't delete files the other is using

@@ -31,8 +31,10 @@ class ConfigManager:
         "runpod_pod_order": [],                # pod IDs, best first within a GPU model
         "runpod_auto_prompt": True,            # offer to start a pod on launch
         "runpod_auto_stop_on_exit": True,      # ask to stop the connected pod when quitting
+        "runpod_max_servers": 2,               # most pods to render on at the same time
         "runpod_spend_limit": 0.0,             # USD per pod run; 0 = no limit
-        "runpod_idle_stop_min": 0,             # stop the pod this long after the queue finishes; 0 = off
+        "runpod_total_limit": 0.0,             # USD for all pods together, this session; 0 = no limit
+        "runpod_idle_stop_min": 0,             # stop a pod this long after it runs out of work; 0 = off
         "runpod_spend_warn_fraction": 0.8,
         # "Keep trying" when every pod is busy
         "runpod_retry_interval_min": 10,       # minutes between sweeps of the pod list

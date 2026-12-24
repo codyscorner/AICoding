@@ -40,7 +40,40 @@ MAX_SEED = 2_147_483_647
 # How often one run may be started over because its server died under it. A run
 # that takes the server down with it (out of memory) must not loop forever.
 MAX_RESTARTS = 1
+PROXY_LAG = 3        # seconds until RunPod's proxy sees a file the pod has just written
 RENAME_TRIES = 20                 # half a second apart
+
+_log_lock = threading.Lock()
+_log_users = 0
+
+
+def _open_log(path: Path):
+    """One log file for every run going on. Only the first run of a batch
+    trims it: rewriting the file under the others would lose their lines."""
+    global _log_users
+    with _log_lock:
+        _log_users += 1
+        if _log_users > 1:
+            return
+        logger.handlers.clear()
+        try:
+            _trim_log(path, keep=50)
+            fh = logging.FileHandler(str(path), mode="a", encoding="utf-8")
+        except OSError:
+            return                       # no log is no reason not to render
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"))
+        logger.addHandler(fh)
+
+
+def _close_log():
+    global _log_users
+    with _log_lock:
+        _log_users -= 1
+        if _log_users == 0:
+            for h in list(logger.handlers):
+                logger.removeHandler(h)
+                h.close()
+
 
 _stamp_lock = threading.Lock()
 _last_stamp = 0
@@ -149,11 +182,14 @@ class RunWorker(QThread):
     failed = pyqtSignal(str)
     server_lost = pyqtSignal(str)        # the server went away, not the run's fault; run it again
 
-    def __init__(self, config: dict, req: RunRequest):
+    def __init__(self, config: dict, req: RunRequest, name: str = ""):
+        """name: the pod's, put before this run's lines in the log file."""
         super().__init__()
         self._cfg = config
         self._req = req
+        self._name = name
         self._cancelled = False
+        self._released = False
         self._prompt_id = ""
         self._runpod = config.get("mode", "local") == "runpod"
         url = config.get("runpod_url", "") if self._runpod else config.get("comfyui_url", "")
@@ -165,13 +201,6 @@ class RunWorker(QThread):
         # across every app and PC that writes to the same network volume.
         self._run_key = f"{self._stamp}_{uuid.uuid4().hex[:6]}"
 
-        log_path = self._base_dir / RUN_LOG_NAME
-        _trim_log(log_path, keep=50)
-        fh = logging.FileHandler(str(log_path), mode="a", encoding="utf-8")
-        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"))
-        logger.handlers.clear()
-        logger.addHandler(fh)
-
     # ------------------------------------------------------------------ #
 
     def cancel(self):
@@ -180,9 +209,15 @@ class RunWorker(QThread):
         # (and keeps billing on RunPod) after the UI says cancelled.
         threading.Thread(target=self._client.interrupt, args=(self._prompt_id,), daemon=True).start()
 
+    def release(self):
+        """Stop, and give the run back to the queue instead of dropping it:
+        its pod is being stopped."""
+        self._released = True
+        self.cancel()
+
     def _log(self, msg: str):
         self.log.emit(msg)
-        logger.info(msg)
+        logger.info(f"[{self._name}] {msg}" if self._name else msg)
 
     def _check_cancel(self):
         if self._cancelled:
@@ -191,6 +226,13 @@ class RunWorker(QThread):
     # ------------------------------------------------------------------ #
 
     def run(self):
+        _open_log(self._base_dir / RUN_LOG_NAME)
+        try:
+            self._run()
+        finally:
+            _close_log()
+
+    def _run(self):
         req = self._req
         try:
             logger.info(RUN_DELIM)
@@ -285,9 +327,9 @@ class RunWorker(QThread):
             render_seconds = time.time() - t_render
 
             if self._runpod:
-                time.sleep(3)  # let the proxy catch up with the written file
+                time.sleep(PROXY_LAG)
+            # No cancel check after this: the video is made and saved.
             outputs = self._download_outputs(info, req)
-            self._check_cancel()
 
             results = [str(p) for p in outputs]
 
@@ -302,17 +344,23 @@ class RunWorker(QThread):
             self._log(done + ")")
             self.finished_ok.emit(results, timing)
         except _Cancelled:
-            self._log("Cancelled.")
-            self.failed.emit("Cancelled")
+            self._on_cancelled()
         except Exception as e:  # noqa: BLE001
             logger.exception("Run failed")
             if self._cancelled:              # e.g. the server vanished while the cancel was going through
-                self._log("Cancelled.")
-                self.failed.emit("Cancelled")
+                self._on_cancelled()
             elif self._server_gone(e):
                 self._hand_back(e)
             else:
                 self.failed.emit(str(e))
+
+    def _on_cancelled(self):
+        if self._released:
+            self._log("Its pod is stopping: this run goes back to the front of the queue.")
+            self.server_lost.emit("released")
+        else:
+            self._log("Cancelled.")
+            self.failed.emit("Cancelled")
 
     def _server_gone(self, error: Exception) -> bool:
         """Did the run fail because its server went away, rather than through

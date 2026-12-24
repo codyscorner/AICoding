@@ -1,16 +1,27 @@
 # ComfyUI Video Creator Multi
 
-Version: 0.1.0
+Version: 0.2.0
 
-**In development: a version of ComfyUI Video Creator that will run one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Running several pods is not built yet; today it does what Video Creator does, on one server, and is hardened so that parallel runs are safe. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
+**In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, tested against pretend pods; it has not been run on real ones yet. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
 
 It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\ComfyUI Video Creator Multi`), its own settings file and its own `VideoCreatorMulti/` folder on the pod volume, so it can be used next to Video Creator.
 
 ### Recent changes
 
+- **v0.2.0** — several pods share one queue: Max servers, a line per pod with a checkbox (use it or not), Cancel and Stop, a total spend limit, idle stop per pod. A failed start can no longer leave a pod billing
 - **v0.1.0** — own identity; run names that never collide on shared storage; same-named images kept apart; a pod that dies or restarts mid-render gives its run back to the queue instead of hanging. Details in [CHANGELOG.md](CHANGELOG.md)
 
 `Technical_Guide.html` still describes the single-server app this one was copied from.
+
+### Several pods at once
+
+1. Set **Max servers** in the header and press **Start Pods**, or just press **Create Video**: pods are started for you.
+2. Each pod gets a line under the header. It takes the next run from the queue whenever it is free.
+3. **Need a pod for something else? Untick it.** It finishes its video, takes no more, and keeps running (and billing). Tick it to put it back to work.
+4. **Stop** ends one pod's billing. If it is rendering, choose *After This Video* or *Stop Now* (the video goes back in the queue).
+5. In Settings → RunPod, set the **spend limit** per pod and for all pods together, and the **idle stop**. Two pods can each reach the per-pod limit, so set the total too.
+
+All pods must use the same network volume: the model check looks at that one volume.
 
 Single-shot ComfyUI API workflow runner with a dark red theme. Pick an image, or nothing but a prompt (text → video), pick a workflow JSON, press Run, and the finished video lands in a local folder — from a local ComfyUI or a RunPod pod.
 
@@ -33,11 +44,11 @@ This is a **separate app from the ComfyUI Workflow Chain Automator**. It shares 
 - **Prompt history with settings** — every run appends prompts + seed + length + LoRAs/strengths + mode + source to the workflow's `<name>.prompt_history.json` (shared with the Chain Automator) and attaches the result file name when done, along with the seed that file was actually generated with (so a Random run's seed can be reused as Fixed later). 📜 History searches entries and reloads the prompt alone or prompt + settings
 - **Seed** random-per-run or fixed; **Steps** applied to every sampler node (WAN hi/lo splits rescaled proportionally); **Megapixels** applied to every `megapixels` input (`ImageScaleToTotalPixels` etc.); **Length / Duration** control when the workflow exposes one
 - **Library tab** — finished videos (Output folder by default; **each workflow saves into its own subfolder** and a *Workflow* selector — *All*, *Unsorted* or one workflow, optionally following the workflow on the active tab — picks which to list; **🗂 Sort into workflow folders…** moves older loose videos into theirs after showing the plan): sort, multi-select, Play (playlist), Delete, **Archive** (move to a separate folder for later, cleans up its cached thumbnail), Open Folder, **🔁 Reuse Settings** (when a video didn't turn out: switches to the tab it was made on and reloads its workflow/prompt/LoRAs/seed/steps so you can tweak and retry — for Image → Video the starting image is pulled from the video's own first frame via ffmpeg rather than the original upload, which is rarely still on disk, and shown as a small preview; for Text → Video there's nothing to select, the prompt and settings just come back. The retry itself isn't logged to history, since the video already carries the prompt it ran with. Videos made by the old Video → Extend tab still show their prompt and settings but can't be reused), filename search (every word must appear, any order; Ctrl+F / Esc) + Year/Month/Day date-created filter, and a *Produced by* pane with the prompt/LoRAs/seed/length behind the selected video (from the prompt history), plus **how long it took to generate** — the whole run, the ComfyUI render part alone, and the sampler's step count with its average seconds per step — for every video made from v2.2.0 on
-- **Run queue you can actually see** — both run tabs share one queue (ComfyUI runs a single prompt at a time), so pressing Create while something's running lines the new run up behind it. **📋 View Queue** opens a live list of what's running and what's waiting — **the frame each run starts from** (the source image) plus tab, workflow, source file and a wrapped three-line prompt per row (settings and the full prompt on hover) — and lets you reorder rows, drop one, or clear the lot. Queueing a run that repeats one already running or waiting (same workflow, source, prompt, LoRAs, seed, steps, megapixels and length) asks first instead of quietly spending the render time twice
+- **Run queue you can actually see** — both run tabs and every pod share one queue (a server renders one video at a time), so pressing Create while something's running lines the new run up behind it. **📋 View Queue** opens a live list of what's running and what's waiting — **the frame each run starts from** (the source image) plus tab, workflow, source file and a wrapped three-line prompt per row (settings and the full prompt on hover) — and lets you reorder rows, drop one, or clear the lot. Queueing a run that repeats one already running or waiting (same workflow, source, prompt, LoRAs, seed, steps, megapixels and length) asks first instead of quietly spending the render time twice
 - **No server? Runs are held, not failed.** Create first checks that ComfyUI answers. In RunPod mode with no pod up, the pod launcher starts by itself; with **Keep Trying**, everything you queue is held until a pod is found and then starts. In Local mode the app says ComfyUI isn't running and starts the held runs as soon as it is. The queue is not saved when the app closes
 - **Local or RunPod** server with separate URLs, "Test connection", and automatic download of the result to the Output folder
 - **Model check & sync (RunPod)** — before a RunPod run, every model file the workflow names (checkpoints, diffusion models, VAEs, text encoders, CLIP vision, upscalers, LoRAs) is looked for in the local models folder and on the pod volume via RunPod's S3 API; files the pod lacks are uploaded from here (files only on the pod bring up a *Model missing locally* box: the pod run can start without them, download only if you also want to run locally; Settings → Models can make that automatic) with sizes verified, and the run starts by itself when done. Cancel aborts the file in flight. A file too big for RunPod's S3 upload (roughly 6-7 GB and up: the pod times out joining the parts, HTTP 524) is tried once and then reported with how to put it on the pod directly, instead of being re-sent. Settings → Models holds the S3 details (Import from S3 Browser config) and the local models root (blank = parent of the LoRAs folder). Module: `model_sync.py`
-- **RunPod pod control** — start and stop your pods from the app instead of the RunPod console. On launch it offers to bring a pod up, tries your pods **in priority order — by GPU model first, so every RTX 6000 is tried before any A100** — and uses the first that actually works, then writes the proxy URL into the config itself. Only existing pods are started; nothing is ever created or terminated. Crucially it rejects a pod that resumes **with no GPU attached** — RunPod pins a stopped pod to one physical machine and, if that machine's card has been rented out meanwhile, starts it GPU-less (HTTP 200, RUNNING, ComfyUI answering, billing, everything on CPU) — stopping it and moving to the next candidate. If every pod is busy you're offered a switch to Local. The header shows **live spend and time remaining** (`2h 17m  |  $4.80 / $10.00  |  4h 41m left`) with an optional **session limit** that warns at 80%, then blocks new runs, lets the current one finish and stops the pod. An optional **idle stop** stops the pod a set time after the queue finishes (DONE) if no new run starts — for overnight queues that end early. On quit you're asked about whichever pod is connected — Yes stops it, No leaves it running (and billing) so the next launch can reconnect to it. The pod the app started is recorded next to the EXE so a crash is caught and cleaned up on the next launch. If any pod is already running when the app launches — one you left up on purpose, or one another app such as the Chain Automator is using — a chooser lists them with live GPU, uptime and spend, and you pick: use it, start another (the running ones are left out of the search; if nothing else can be started you're offered the running one instead), stop it, or skip. A pod started outside the app is never stopped automatically — the spend limit only blocks new runs on it; it is stopped only if you answer Yes on the quit prompt
+- **RunPod pod control** — start and stop your pods from the app instead of the RunPod console. Only existing pods are started; nothing is ever created or terminated. **Start Pods** brings up as many as *Max servers* at the same time, in your saved pod order, and work begins on the first one that is ready. A pod that resumes **with no GPU attached** is stopped and the next one is tried: RunPod pins a stopped pod to one machine and, if that machine's card has been rented out, starts it anyway without a GPU (HTTP 200, RUNNING, billing, everything on the CPU). Pods that are already running, one you left up or one the Chain Automator is using, are listed first with card, uptime and spend, each with a tick: ticked ones join the queue, the others are left alone. The header shows **what all pods together have cost**, the rate per hour and your balance. **Spend limits** per pod and for all pods together warn at 80%, then block new runs, let the current video finish and stop the pod. **Idle stop** stops a pod a set time after it runs out of work. A pod started outside the app is never stopped by a spend limit, and an unticked pod is never stopped automatically at all. On quit you tick which pods to stop; the rest stay up and the next launch offers them again. The pods the app started are recorded next to the EXE, so a crash is noticed on the next launch
 - **Keep trying until a pod frees up** — because the pods are pinned to specific machines, all of them being busy is normal. Rather than giving up, the app can re-sweep the list every few minutes for a set window (default: every 10 minutes for 2 hours) and **play a sound of your choosing** the moment one comes up, raising the window since the pod starts billing then. The same sound plays if the window expires with nothing found, so you get an answer either way without watching the screen
 - Live step progress over the ComfyUI websocket (polling fallback), Cancel that interrupts the server, built-in video player, run log
 
@@ -59,7 +70,7 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 
 **From source:** `run.bat` (or `python main.py`)
 
-**EXE:** `P:\Apps\AICoded\ComfyUI Video Creator\ComfyUI_Video_Creator.exe`
+**EXE:** not built yet; it will go to `P:\Apps\AICoded\ComfyUI Video Creator Multi\ComfyUI_Video_Creator_Multi.exe`
 
 1. ⚙ Settings (tabbed: **Server / Folders / RunPod / Prompts**) → on *Server* choose Local/RunPod and the URL and press *Test connection*; on *Folders* set Images, Workflows and Output.
    - On *RunPod*, the pod list fills itself in when the tab opens. The pod list is the order the chain uses, top to bottom: ▲▼ move any pod anywhere, whatever card it has. Moving a card in *GPU priority* sorts the pod list by card (you can still move pods freely afterwards), and a new or rebuilt pod joins the pods with the same card.
@@ -89,19 +100,21 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 | `staging_dir_local` | Local folder for staging an image for folder-loader workflows (blank = app `temp`) |
 | `runpod_input_dir` | Absolute path of ComfyUI's `input` folder on the pod (folder-loader workflows) |
 | `ffmpeg_path` | Optional explicit ffmpeg path |
-| `runpod_gpu_order` | GPU models in priority order, e.g. RTX 6000 before A100. Outranks `runpod_pod_order`; a model not listed sorts last (blank = no card preference) |
-| `runpod_pod_order` | Pod IDs in priority order *within* a GPU model (blank = whatever the account lists) |
-| `runpod_auto_prompt` | Offer to start a pod when the app launches |
-| `runpod_auto_stop_on_exit` | On quit, ask whether to stop the connected pod (any pod in use, including one adopted from the launch chooser); off = never ask |
-| `runpod_spend_limit` | USD per pod run before new runs are blocked (0 = off) |
-| `runpod_idle_stop_min` | Stop the connected pod this many minutes after the queue finishes (DONE) with nothing new started; 10-minute steps, 0 = off |
+| `runpod_gpu_order` | GPU models in priority order. Decides where a pod that `runpod_pod_order` has never seen goes |
+| `runpod_pod_order` | Pod IDs in the order they are started and offered work (blank = whatever the account lists) |
+| `runpod_max_servers` | Most pods to start for the queue (default 2) |
+| `runpod_auto_prompt` | Offer to start pods when the app launches |
+| `runpod_auto_stop_on_exit` | On quit, ask which connected pods to stop; off = never ask, and leave them running |
+| `runpod_spend_limit` | USD one pod may cost each time it is started (0 = off) |
+| `runpod_total_limit` | USD all pods together may cost while the app is open (0 = off) |
+| `runpod_idle_stop_min` | Stop a pod this many minutes after it runs out of work; 10-minute steps, 0 = off |
 | `runpod_retry_interval_min` | Minutes between sweeps when every pod is busy |
 | `runpod_retry_window_min` | Give up looking after this long |
 | `alert_sound_path` | Sound played when a pod is found, when giving up, and when a queue of 2+ runs finishes |
 | `alert_sound_enabled` | Play the alert sound |
 | `s3_delete_outputs_after_download` | RunPod mode: delete each result from the pod volume (via S3) right after it is downloaded and its size matches (default off) |
 | `s3_output_prefix` | ComfyUI's output folder inside the bucket (default `runpod-slim/ComfyUI/output/`) |
-| `s3_input_prefix` | ComfyUI's input folder inside the bucket (default `runpod-slim/ComfyUI/input/`) — used by Settings → Models → 🧹 Clean up pod folders, which empties `<output prefix>VideoCreator/` and `<input prefix>VideoCreator/` after confirmation |
+| `s3_input_prefix` | ComfyUI's input folder inside the bucket (default `runpod-slim/ComfyUI/input/`) — used by Settings → Models → 🧹 Clean up pod folders, which empties `<output prefix>VideoCreatorMulti/` and `<input prefix>VideoCreatorMulti/` after confirmation |
 
 The RunPod **API key** is not in this file — it lives in `api_keys.json` next to the app (key `runpod_api_key`), or in the `RUNPOD_API_KEY` environment variable, which takes precedence. `video_creator_config.json` is preserved and copied on every deploy, so a secret in it would travel with the build.
 
@@ -119,7 +132,7 @@ The file goes in `<Output>/<workflow path without .json>/` (e.g. `Series 1/MiniM
 build.bat
 ```
 
-Builds a **one-folder** app with the repo `.venv` and deploys `ComfyUI_Video_Creator.exe` plus its `_internal\` folder (and `app_icon.ico` / `ffmpeg.exe`) to `P:\Apps\AICoded\ComfyUI Video Creator\`, then refreshes the Start Menu shortcuts. The previous EXE and `_internal` are kept as timestamped `.bak` names; settings beside the EXE are not touched. Close the app first. Keep the EXE and `_internal` together when moving it. Bump `VERSION` in `main.py` (and this README + CHANGELOG) before every build.
+Builds a **one-folder** app with the repo `.venv` and deploys `ComfyUI_Video_Creator_Multi.exe` plus its `_internal\` folder (and `app_icon.ico` / `ffmpeg.exe`) to `P:\Apps\AICoded\ComfyUI Video Creator Multi\`, then refreshes the Start Menu shortcuts. The previous EXE and `_internal` are kept as timestamped `.bak` names; settings beside the EXE are not touched. Close the app first. Keep the EXE and `_internal` together when moving it. Bump `VERSION` in `main.py` (and this README + CHANGELOG) before every build.
 
 ## Project layout
 
@@ -130,6 +143,9 @@ Builds a **one-folder** app with the repo `.venv` and deploys `ComfyUI_Video_Cre
 | `workflow_tools.py` | Load/validate API workflows, detect input/prompt/seed/length/output nodes, patch them |
 | `comfy_client.py` | Upload, queue, websocket/poll wait, history, download, interrupt |
 | `run_worker.py` | Background thread for one run: feed source → queue → wait → download |
+| `fleet.py` | What is known about each connected pod, a run's progress, the session file (no Qt) |
+| `runpod_api.py` | RunPod calls: list, start several at once, stop, spend. Also a command line tool |
+| `ui/pod_control.py` / `ui/pod_strip.py` / `ui/pods_dialog.py` | The pods of this session and their limits / the line per pod / the pick and quit dialogs |
 | `prompt_rewriter.py` / `llm_providers.py` | MiniMax H3 prompt writing (guide-embedded system prompt, Premise + Style, picture as a data URL) and the LM Studio / OpenRouter / Gemini / Groq / Anthropic calls + model lists |
 | `remote_cleanup.py` | Delete a downloaded result from the RunPod volume over S3 (size-verified, opt-in) |
 | `media_tools.py` | ffmpeg discovery, thumbnails, probe |
@@ -138,6 +154,14 @@ Builds a **one-folder** app with the repo `.venv` and deploys `ComfyUI_Video_Cre
 | `processed.py` | Which sources one workflow has already turned into a video that is still in the Library |
 | `file_ops.py` | Recycle-Bin delete (shell `SHFileOperation`) + thumbnail-cache cleanup |
 | `ui/` | Dark red theme, thumbnail browsers, run panel, queue view, clone dialog, settings dialog, video player, main window |
+
+## Tests
+
+```
+..\.venv\Scripts\python.exe -m pytest
+```
+
+They use pretend ComfyUI servers and a pretend RunPod: no pod is started and nothing is spent.
 
 ## Changelog
 

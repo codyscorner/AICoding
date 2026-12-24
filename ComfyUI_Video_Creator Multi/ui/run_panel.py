@@ -26,6 +26,8 @@ from ui.prompt_history import (
     make_entry,
 )
 from scenes import ORDER_SEQUENTIAL, ORDER_SHUFFLE, SCENES_NAME, find_tags, get_library
+from fleet import RunProgress
+from ui.pod_strip import draw_bar
 from ui.scene_tag_edit import SceneTagEdit
 from ui.scenes_dialog import ScenesDialog
 from ui.styles import COLORS
@@ -41,9 +43,6 @@ MAX_LOG_LINES = 600
 # running (see _confirm_not_a_repeat).
 RANDOM_SEED_NOTE = """The seed is random, so the result won't be identical — but every setting you picked is the same."""
 FIXED_SEED_NOTE = """The seed is fixed at the same value, so this would render the very same video."""
-# Progress-bar sub-units per plan unit (one sampler step or one
-# post-sampling node), so a node's own progress fills its slice.
-PROGRESS_SUBUNITS = 100
 
 # The positive prompt editor is what gets edited every run, so it takes
 # all the slack in the Prompts pane; the negative is a pop-out only.
@@ -230,15 +229,8 @@ class RunPanel(QWidget):
         self._story_batch: _StoryBatchThread | None = None
         self._story_batch_sources: list[Path] = []
         self._lm_check_thread: _LMStudioCheckThread | None = None
-        self._run_started = 0.0
-        # progress bookkeeping
-        self._sampler_total = 0
-        self._phases_total = 0
-        self._phases_seen = 0
-        self._phase_label = ""
-        self._offset = 0
-        self._last_value = 0
-        self._last_max = 0
+        self._run: RunProgress | None = None     # the run this tab's progress bar follows
+        self._run_name = ""                      # its pod, when there are several
 
         self.setMinimumWidth(560)
         root = QVBoxLayout(self)
@@ -592,7 +584,7 @@ class RunPanel(QWidget):
         root.addLayout(prog_row)
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
-        self._elapsed_timer.timeout.connect(self._tick)
+        self._elapsed_timer.timeout.connect(self.draw_progress)
 
         # ── Log | Results ───────────────────────────────────────────────
         bottom = QHBoxLayout()
@@ -1189,6 +1181,7 @@ class RunPanel(QWidget):
     def _on_story_batch_finished(self):
         n = len(self._story_batch_sources)
         self.append_log(f"Prompt writing done — queued {self._story_batch_queued} of {n} selected images")
+        self._story_batch.wait()        # see _model_check_finished in main_window
         self._story_batch = None
         self._story_btn.setEnabled(True)
         self._story_btn.setText("🎬 Write Prompt")
@@ -1867,7 +1860,7 @@ class RunPanel(QWidget):
 
     def _update_run_enabled(self):
         # Stays enabled while a job is running — clicking it then just adds
-        # another request to the shared queue (ComfyUI runs one at a time).
+        # another request to the shared queue.
         ok = self._workflow_path is not None and self._analysis is not None
         if ok and self.kind == "text":
             ok = bool(self._analysis.prompts) and not (self._analysis.accepts_image or self._analysis.accepts_video)
@@ -2009,14 +2002,14 @@ Queue it anyway?""",
     def set_queue_probe(self, probe):
         self._queue_probe = probe
 
-    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = "", held: str = ""):
-        """Reflects the app-wide queue (shared across both tabs — ComfyUI
-        only runs one prompt at a time regardless of which tab queued it).
+    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = "", held: str = "", running: int = 1):
+        """Reflects the app-wide queue, shared by both tabs and every server.
         held: why nothing is running yet ("waiting for a RunPod pod"), or ""."""
         for w in (self._queue_lbl, self._view_queue_btn, self._clear_queue_btn):
             w.setVisible(count > 0)
         if count:
-            text = f"⏳ {count} held, {held}" if held else f"⏳ {count} queued behind this run"
+            text = f"⏳ {count} held, {held}" if held else (
+                f"⏳ {count} queued behind {'this run' if running <= 1 else f'the {running} runs going on'}")
             if next_up:
                 text += f"  —  next: {next_up}"
             self._queue_lbl.setText(text)
@@ -2041,22 +2034,26 @@ Queue it anyway?""",
         self._progress.setFormat("")
         self._progress_lbl.setText(message)
 
-    def set_running(self, running: bool, active: bool = True):
-        """running: a job is in progress somewhere; active: this panel owns it."""
-        self._cancel_btn.setEnabled(running and active)
-        if running and active:
+    def follow(self, run: RunProgress, name: str = "", fresh: bool = True):
+        """Show this run in the tab's progress bar from now on. fresh: nothing
+        else from this tab is running, so the log starts empty."""
+        if fresh:
             self._log.clear()
-            self._progress.setStyleSheet("")   # clear the "DONE" yellow from a previous run
-            self._progress.setRange(0, 0)
-            self._progress.setFormat("")
-            self._progress_lbl.setText("Starting…")
-            self._run_started = time.time()
-            self._sampler_total = self._phases_total = self._phases_seen = 0
-            self._phase_label = ""
-            self._offset = self._last_value = self._last_max = 0
-            self._elapsed_timer.start()
-        elif not running:
-            self._elapsed_timer.stop()
+        self._run, self._run_name = run, name
+        self._cancel_btn.setEnabled(True)
+        self._progress.setStyleSheet("")   # clear the "DONE" yellow from a previous run
+        self._elapsed_timer.start()
+        self.draw_progress()
+
+    def unfollow(self):
+        """None of this tab's runs is going on any more."""
+        self._run = None
+        self._cancel_btn.setEnabled(False)
+        self._elapsed_timer.stop()
+
+    @property
+    def following(self) -> RunProgress | None:
+        return self._run
 
     # ------------------------------------------------------------------ #
     # Worker feedback
@@ -2068,62 +2065,15 @@ Queue it anyway?""",
             self._log.takeItem(0)
         self._log.scrollToBottom()
 
-    def on_plan(self, total_steps: int, phases: int):
-        self._sampler_total = max(0, total_steps)
-        self._phases_total = max(0, phases)
-        self._phases_seen = 0
-        self._phase_label = ""
-        self._offset = self._last_value = self._last_max = 0
-        total = self._sampler_total + self._phases_total
-        if total > 0:
-            # Sub-units per step so a post-sampling node's own progress can
-            # fill its slice smoothly instead of jumping a whole unit.
-            self._progress.setRange(0, total * PROGRESS_SUBUNITS)
-            self._progress.setValue(0)
-            self._progress.setFormat("%p%")
-        else:
-            self._progress.setRange(0, 0)
-
-    def _advance(self, units: float):
-        """Move the bar forward only. Post-sampling nodes emit step counts of
-        their own (frames, tiles) and those must never rewind the bar."""
-        if self._progress.maximum() > 0:
-            # Stop one sub-unit short: 100% belongs to on_done, after the
-            # finished file has been pulled off the server.
-            value = min(int(units * PROGRESS_SUBUNITS), self._progress.maximum() - 1)
-            self._progress.setValue(max(self._progress.value(), value))
-
-    def _in_post_phase(self) -> bool:
-        """True once a post-sampling node is running and the sampler has no
-        steps left — anything ComfyUI reports now belongs to that node."""
-        return bool(self._phases_seen) and (
-            not self._sampler_total or self._offset + self._last_value >= self._sampler_total)
-
-    def on_step(self, value: int, vmax: int):
-        if self._in_post_phase():
-            # VAE decode / video save report their own value/max; show them
-            # inside the current phase rather than restarting the step count.
-            base = self._sampler_total + self._phases_seen - 1
-            frac = min(value / vmax, 1.0) if vmax > 0 else 0.0
-            self._advance(base + frac)
-            self._progress_lbl.setText(
-                f"{self._phase_label} {value}/{vmax} · {self._elapsed()}".lstrip())
+    def draw_progress(self):
+        if self._run is None:
             return
-        if value < self._last_value:
-            self._offset += self._last_max
-        self._last_value, self._last_max = value, vmax
-        cum = min(self._offset + value, self._sampler_total) if self._sampler_total else self._offset + value
-        self._advance(cum)
-        shown_total = self._sampler_total or vmax
-        self._progress_lbl.setText(f"Step {cum}/{shown_total} · {self._elapsed()}")
+        draw_bar(self._progress, self._run.fraction)
+        name = f"{self._run_name}: " if self._run_name else ""
+        self._progress_lbl.setText(name + self._run.text())
 
-    def on_phase(self, label: str):
-        self._phases_seen += 1
-        self._phase_label = label
-        self._advance(self._sampler_total + self._phases_seen - 1)
-        self._progress_lbl.setText(f"{label} · {self._elapsed()}")
-
-    def on_done(self, paths: list[str], req: RunRequest | None = None, timing: dict | None = None):
+    def show_finished(self, run: RunProgress):
+        """This tab's last run is done."""
         self._progress.setRange(0, 1)
         self._progress.setValue(1)
         self._progress.setFormat("DONE")
@@ -2131,7 +2081,9 @@ Queue it anyway?""",
             f"QProgressBar {{ color: {COLORS['bg_dark']}; font-weight: bold; }}"
             f"QProgressBar::chunk {{ background-color: {COLORS['warning']}; }}"
         )
-        self._progress_lbl.setText(f"Finished in {self._elapsed()}")
+        self._progress_lbl.setText(f"Finished in {run.elapsed()}")
+
+    def on_done(self, paths: list[str], req: RunRequest | None = None, timing: dict | None = None):
         try:
             import winsound
             winsound.MessageBeep(winsound.MB_ICONASTERISK)
@@ -2151,24 +2103,9 @@ Queue it anyway?""",
             add_results(req.workflow_path, req.history_index, [Path(p).name for p in paths], timing,
                         source=req.source_path.name if req.source_path is not None else "")
 
-    def on_failed(self, message: str):
-        self._progress.setRange(0, 1)
-        self._progress.setValue(0)
-        self._progress.setFormat("")
-        self._progress_lbl.setText(("Cancelled" if message == "Cancelled" else "Failed") + f" after {self._elapsed()}")
-        self.append_log(("✕ " + message) if message != "Cancelled" else "Cancelled by user")
-
-    def _tick(self):
-        text = self._progress_lbl.text()
-        if "·" in text:
-            head = text.split("·", 1)[0].strip()
-            self._progress_lbl.setText(f"{head} · {self._elapsed()}")
-        else:
-            self._progress_lbl.setText(f"{text.split(' (', 1)[0]} ({self._elapsed()})")
-
-    def _elapsed(self) -> str:
-        m, s = divmod(int(time.time() - self._run_started), 60)
-        return f"{m:02d}m {s:02d}s"
+    def show_failed(self, run: RunProgress, message: str):
+        """This tab's last run ended without a video."""
+        self.show_waiting(("Cancelled" if message == "Cancelled" else "Failed") + f" after {run.elapsed()}")
 
     # ------------------------------------------------------------------ #
     # Results

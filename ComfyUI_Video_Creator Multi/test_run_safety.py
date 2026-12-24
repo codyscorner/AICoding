@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import requests
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication
 
 import comfy_client
 import remote_cleanup
@@ -30,7 +30,7 @@ import run_worker
 from comfy_client import ComfyClient, ServerLost, ServerWatch
 from run_worker import RunRequest, RunWorker, new_run_stamp, upload_name
 
-APP = QCoreApplication.instance() or QCoreApplication([])
+APP = QApplication.instance() or QApplication([])
 
 WORKFLOW = {
     "1": {"class_type": "LoadImage", "inputs": {"image": "baked_in.png"}},
@@ -40,7 +40,8 @@ WORKFLOW = {
 
 
 class FakeComfy:
-    """mode: "ok" finishes every prompt at once; "render" keeps it running;
+    """mode: "ok" finishes every prompt after render_time (at once, unless a
+    test sets it); "render" keeps it running;
     "forget" answers but knows nothing, like a restarted ComfyUI; "gone" is
     RunPod's proxy for a stopped pod (404 to everything); "error" reports a
     failed render; "die_on_download" renders, then the pod disappears."""
@@ -49,6 +50,8 @@ class FakeComfy:
         self.volume = {} if volume is None else volume
         self.mode = mode
         self.prompts = {}
+        self.queued_at = {}
+        self.render_time = 0.0
         self.view_failures = 0
         self.upload_500s = 0
         outer = self
@@ -82,17 +85,20 @@ class FakeComfy:
         self.httpd.shutdown()
         self.httpd.server_close()
 
+    def busy(self, pid):
+        return self.mode == "render" or time.time() < self.queued_at.get(pid, 0) + self.render_time
+
     def get(self, h, url):
         if self.mode == "gone":
             return h.reply(404, b"<html>not found</html>", "text/html")
         if url.path == "/system_stats":
             return h.reply(200, {})
         if url.path == "/queue":
-            running = [[0, pid] for pid in self.prompts] if self.mode == "render" else []
+            running = [[0, pid] for pid in self.prompts if self.busy(pid)]
             return h.reply(200, {"queue_running": running, "queue_pending": []})
         if url.path.startswith("/history/"):
             pid = url.path.rsplit("/", 1)[1]
-            if self.mode == "forget" or pid not in self.prompts:
+            if self.mode in ("forget", "render") or pid not in self.prompts or self.busy(pid):
                 return h.reply(200, {})
             if self.mode == "error":
                 status = {"completed": False, "status_str": "error", "messages": [
@@ -136,6 +142,7 @@ class FakeComfy:
             pid = f"prompt-{len(self.prompts) + 1}"
             prefix = wf["3"]["inputs"]["filename_prefix"]
             self.prompts[pid] = prefix
+            self.queued_at[pid] = time.time()
             # The "video" is the picture it was given, so a test can see which one it was.
             self.volume[f"output/{prefix}_00001_.mp4"] = self.volume.get(f"input/{wf['1']['inputs']['image']}", b"?")
             return h.reply(200, {"prompt_id": pid})

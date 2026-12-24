@@ -1,199 +1,132 @@
-"""Header widget that starts, watches and stops the RunPod pod.
+"""Header widget that starts, watches and stops the RunPod pods.
 
-Owns everything pod-related so main_window only has to place it and answer one
-question — "is a generation running right now?" — which decides whether hitting
-the spend limit stops the pod immediately or waits for the current job.
+Owns everything about the pods: which ones this session is connected to, which
+of them take runs (their checkbox), what they cost and when they stop.
+main_window hands out the runs and tells it what each pod is rendering.
 
-See RUNPOD_POD_CONTROL_PLAN.md for the design and the reasoning behind the
+Only existing pods are started and stopped, never created or terminated. See
+MULTI_SERVER_PLAN.md for the rules and RUNPOD_POD_CONTROL_PLAN.md for the
 zero-GPU check and the soft spend limit.
 """
 
 from __future__ import annotations
 
-import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QApplication
-from PyQt6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QProgressDialog, QPushButton,
-    QStyleFactory, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
-)
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox, QWidget
 
 import alerts
 import runpod_api
 from config import app_dir
-from ui.pod_worker import PodStartWorker, PodStopWorker
+from fleet import PodSlot, RunProgress, Server, read_session, write_session
+from ui.pod_strip import PodStrip
+from ui.pod_worker import PodListWorker, PodStartWorker, PodStopWorker
+from ui.pods_dialog import MAX_SERVERS, PodsDialog, QuitPodsDialog, count
 from ui.styles import COLORS
 
-# Remembers the pod this app started, so a crash can be cleaned up next launch
-# and so auto-stop never touches a pod someone started in the console.
 SESSION_FILE = "runpod_session.json"
 
-# The chain's progress used to exist only in the on-screen log, which made an
-# intermittent "it said no but the pod was fine" impossible to investigate after
-# the fact. Every line is now also appended here, with a timestamp.
+# Every progress line also goes to this file, with a timestamp, so "it said no
+# but the pod was fine" can be looked into afterwards.
 POD_LOG = "runpod_pod.log"
 POD_LOG_MAX_LINES = 2000
 
 POLL_MS = 60_000        # spend moves by cents; once a minute is plenty
+STOP_SETTLE = 60        # a stopped pod can still read RUNNING for this long
+QUIT_WAIT_MS = 12_000   # how long quitting waits for a half-started pod to back out
 
 
-class RunningPodDialog(QDialog):
-    """Launch-time chooser: the pods that are up right now, with live status,
-    and what to do about them. `choice` is "use" / "start" / "stop" / "skip"
-    after exec(); `selected_id` is the highlighted pod."""
-
-    def __init__(self, running: list[dict], opener: str, session_id: str = "",
-                 configured_id: str = "", parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("RunPod — pods already running")
-        self.choice = "skip"
-        self._ids = [p.get("id", "") for p in running]
-        lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(opener + "\n\nUse one for this session, start another, or stop one."))
-        # Column widths are budgets in characters, not measurements of the
-        # current text: a pod name or GPU longer than its budget elides, a
-        # short one leaves room. Measured in the real font, plus the cell
-        # padding and the style's own margins, so nothing clips at any font.
-        COLS = (("#", 3), ("Pod", 25), ("GPU", 25), ("Up", 10), ("$/hr", 10), ("Spent", 10), ("", 20))
-        self._table = QTableWidget(len(running), len(COLS), self)
-        self._table.setHorizontalHeaderLabels([c for c, _ in COLS])
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # no dotted focus cell
-        # The native Windows style paints its own per-cell highlight frame on
-        # the selected row (a light edge at every cell boundary) regardless of
-        # the stylesheet; Fusion paints exactly what the stylesheet says.
-        self._table.setStyle(QStyleFactory.create("Fusion"))
-        self._table.setShowGrid(False)
-        self._table.setWordWrap(False)
-        self._table.verticalHeader().setVisible(False)
-        self._table.horizontalHeader().setHighlightSections(False)
-        self._table.horizontalHeader().setSectionsClickable(False)
-        for row, pod in enumerate(running):
-            pid = pod.get("id", "")
-            note = ("this app's pod" if pid == session_id
-                    else "current connection" if pid == configured_id else "")
-            gpu = ((pod.get("gpu") or {}).get("id") or "?").replace("NVIDIA ", "").replace(" Server Edition", "")
-            cells = [str(row + 1), pod.get("name") or pid, gpu,
-                     runpod_api.format_duration(runpod_api.uptime_seconds(pod)),
-                     f"${runpod_api.hourly_cost(pod):.2f}", f"${runpod_api.spend_so_far(pod):.2f}", note]
-            for col, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)    # matches the headers
-                self._table.setItem(row, col, item)
-        PAD = 10                                   # matches the ::item padding below
-        header = self._table.horizontalHeader()
-        fm = self._table.fontMetrics()
-        total = 0
-        for col, (_label, chars) in enumerate(COLS):
-            width = fm.horizontalAdvance("0" * chars) + 2 * PAD + 16
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-            self._table.setColumnWidth(col, width)
-            total += width
-        header.setStretchLastSection(True)         # the note column absorbs any remainder
-        self._table.setStyleSheet(
-            f"QTableWidget {{ background-color: {COLORS['bg_input']}; color: {COLORS['fg_primary']};"
-            f" border: 1px solid {COLORS['border']}; outline: none; }}"
-            f"QTableWidget::item {{ padding: 6px {PAD}px; border: none; }}"
-            f"QTableWidget::item:selected {{ background-color: {COLORS['accent']}; color: {COLORS['fg_primary']}; }}"
-            f"QTableWidget::item:focus {{ border: none; outline: none; }}"
-            f"QHeaderView::section {{ background-color: {COLORS['bg_light']}; color: {COLORS['fg_secondary']};"
-            f" border: none; border-bottom: 1px solid {COLORS['border']}; padding: 6px {PAD}px; font-weight: bold; }}")
-        # One line per pod, tall enough for the rows it has (up to six).
-        row_h = fm.height() + 14
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self._table.verticalHeader().setDefaultSectionSize(row_h)
-        rows_h = row_h * min(len(running), 6)
-        self._table.setFixedHeight(header.height() + rows_h + 2 * self._table.frameWidth() + 4)
-        self.setMinimumWidth(total + 2 * self._table.frameWidth() + 40)
-        self._table.selectRow(0)
-        self._table.doubleClicked.connect(lambda *_: self._pick("use"))
-        lay.addWidget(self._table)
-        row = QHBoxLayout()
-        for label, choice in (("Use selected", "use"), ("Start another pod", "start"),
-                              ("Stop selected", "stop"), ("Skip", "skip")):
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _=False, c=choice: self._pick(c))
-            if choice == "use":
-                btn.setDefault(True)
-            row.addWidget(btn)
-        lay.addLayout(row)
-
-    @property
-    def selected_id(self) -> str:
-        rows = self._table.selectionModel().selectedRows()
-        return self._ids[rows[0].row()] if rows else (self._ids[0] if self._ids else "")
-
-    def _pick(self, choice: str):
-        self.choice = choice
-        self.accept()
+def _retire(worker: QThread):
+    """`finished` arrives a moment before the thread has really ended, and Qt
+    aborts the program if its object goes away first."""
+    worker.wait()
+    worker.deleteLater()
 
 
 class PodControl(QWidget):
-    server_changed = pyqtSignal()      # pod came up / went away — refresh the mode label
-    log = pyqtSignal(str)              # progress lines, echoed into the active run panel
-    # How a pod launch ended, for the runs main_window is holding: "ready",
-    # "local" (switched to Local), "retrying" (Keep Trying), or "stopped"
-    # (closed, cancelled, failed or gave up: nothing is looking for a pod).
+    servers_changed = pyqtSignal()       # a pod joined, left, or takes runs / no longer does
+    joined = pyqtSignal(str, bool)       # pod id, whether its ComfyUI is known to answer
+    log = pyqtSignal(str)                # progress lines, echoed into the run panels
+    # How looking for a pod ended when it brought none: "local" (switched to
+    # Local), "retrying" (Keep Trying), or "stopped" (closed, cancelled, failed
+    # or gave up: nothing is looking for a pod).
     launch_ended = pyqtSignal(str)
+    cancel_run = pyqtSignal(str)         # pod id: cancel what it is rendering
+    release_run = pyqtSignal(str)        # pod id: it is being stopped, give its run back to the queue
 
-    def __init__(self, config, is_busy: Callable[[], bool], parent=None):
+    def __init__(self, config, work_coming: Callable[[], bool], parent=None):
+        """work_coming: is a model check or copy going on, so that idle pods
+        are about to be used?"""
         super().__init__(parent)
         self._config = config
-        self._is_busy = is_busy
-        self._pod_id = ""              # the pod currently in use (shown in the header)
-        self._skip: set[str] = set()   # pods the launch chooser said to leave alone this session
-        self._stopped_at_launch: set[str] = set()
-        self._owned = False            # did THIS app start it? governs spend-limit auto-stop only
+        self._work_coming = work_coming
+        self._slots: dict[str, PodSlot] = {}
+        self._ours: dict[str, bool] = {}     # pods this app started -> left running on purpose
+        self._retired = 0.0                  # spent this session by pods that are gone
+        self._total_warned = False
+        self._worked = False                 # has any run been handed out?
+        self.vanished = False                # the last ticked pod went away without being told to
+        self._stopped: dict[str, float] = {}               # pod id -> when it was stopped
         self._start_worker: PodStartWorker | None = None
-        self._stop_worker: PodStopWorker | None = None
-        self._progress: QProgressDialog | None = None
-        self._stop_when_idle = False
-        self._warned = False
-        self._chain_reported = False    # this start chain has already said how it ended
-        self._quiet = False             # retry sweeps run without the modal dialog
-        self._retry_deadline = 0.0      # epoch seconds; 0 = not retrying
+        self._stop_workers: dict[str, PodStopWorker] = {}
+        self._poller: PodListWorker | None = None
+        self._poll_started = 0.0
+        self._poll_again = False
+        self._balance: dict = {}             # last account_balance() result
+        self._asking = False                 # a dialog about which pods to use is open
+        self._retry_deadline = 0.0           # epoch seconds; 0 = not retrying
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._retry_tick)
-        self._idle_deadline = 0.0       # epoch seconds the idle stop fires; 0 = not counting
-        self._idle_timer = QTimer(self)
-        self._idle_timer.setSingleShot(True)
-        self._idle_timer.timeout.connect(self._idle_tick)
-        self._balance_worker = None     # BalanceWorker in flight, or None
-        self._balance: dict = {}        # last account_balance() result
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
-        # A coloured dot carries the spend status (green ok / amber warn /
-        # red over); the text itself stays one solid light colour.
-        self._status_dot = QLabel("")
-        self._status_dot.setObjectName("subtitle")
-        lay.addWidget(self._status_dot)
+        # The coloured dot carries the status; the text stays one light colour.
         self._spend_lbl = QLabel("")
-        self._spend_lbl.setObjectName("subtitle")
         lay.addWidget(self._spend_lbl)
-        self._btn = QPushButton("Start Pod")
+        max_lbl = QLabel("Max servers:")
+        lay.addWidget(max_lbl)
+        self._max_spin = QSpinBox()
+        self._max_spin.setRange(1, MAX_SERVERS)
+        self._max_spin.setValue(self.max_servers)
+        self._max_spin.setFixedWidth(62)
+        self._max_spin.valueChanged.connect(self._on_max_changed)
+        lay.addWidget(self._max_spin)
+        tip = ("The most pods to start for the queue. If fewer are available it runs on the ones it gets.\n"
+               "Lowering this doesn't stop a pod that is already up: untick it or stop it in its line.")
+        for w in (max_lbl, self._max_spin):
+            w.setToolTip(tip)
+        self._btn = QPushButton("Start Pods")
         self._btn.setObjectName("secondary_btn")
         self._btn.clicked.connect(self._on_button)
         lay.addWidget(self._btn)
 
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._poll)
-        self._timer.start(POLL_MS)
+        # The pod lines. main_window puts this under the header. Queued, so a
+        # line may be taken away while its own button is being handled.
+        self.strip = PodStrip()
+        queued = Qt.ConnectionType.QueuedConnection
+        self.strip.use_changed.connect(self._on_use_changed, queued)
+        self.strip.stop_clicked.connect(self._on_stop_clicked, queued)
+        self.strip.cancel_clicked.connect(self.cancel_run, queued)
+        self.strip.cancel_start.connect(self.cancel_start, queued)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll)
+        self._poll_timer.start(POLL_MS)
+        self._tick_timer = QTimer(self)
+        self._tick_timer.timeout.connect(self._tick)
+        self._tick_timer.start(1000)
         self.log.connect(self._write_log)
-        self._refresh_button()
+        self._refresh()
 
     def _write_log(self, msg: str):
-        """Mirror every pod-chain line to a file next to the EXE."""
-        path = Path(self._config.get("_base_dir", str(app_dir()))) / POD_LOG
+        """Mirror every pod line to a file next to the EXE."""
+        path = self._base_dir() / POD_LOG
         try:
             if path.exists() and path.stat().st_size > 300_000:
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -204,411 +137,491 @@ class PodControl(QWidget):
             pass
 
     # ------------------------------------------------------------------ #
-    # State
+    # What main_window asks
     # ------------------------------------------------------------------ #
 
     @property
-    def pod_id(self) -> str:
-        return self._pod_id
+    def slots(self) -> list[PodSlot]:
+        return list(self._slots.values())
+
+    def servers(self) -> list[Server]:
+        """The pods that take runs, in the order they joined."""
+        return [Server(s.id, s.url, s.name) for s in self._slots.values() if s.takes_runs]
 
     @property
-    def owned(self) -> bool:
-        """True only when THIS app started the pod, so only then may it be
-        stopped automatically (spend limit). The quit prompt asks either way."""
-        return self._owned
+    def looking(self) -> bool:
+        """Is a pod being looked for, or the user being asked about it?"""
+        return self._start_worker is not None or self._retry_deadline > 0 or self._asking
 
-    def _session_path(self) -> Path:
-        return Path(self._config.get("_base_dir", str(app_dir()))) / SESSION_FILE
+    def why_none(self) -> str:
+        """Pods are connected but none takes runs: "watch" (one is still
+        coming up), "limit", "stopping", "unchecked", or "" with no pods."""
+        used = [s for s in self._slots.values() if s.use and not s.gone]
+        if any(not s.gpu_ok for s in used):
+            return "watch"
+        if any(s.limit_hit for s in used):
+            return "limit"
+        if used:
+            return "stopping"
+        return "unchecked" if any(not s.gone for s in self._slots.values()) else ""
 
-    def _remember(self, pod_id: str, owned: bool = True, left_running: bool = False):
-        self._pod_id = pod_id
-        self._owned = owned
-        if not owned:
-            # Not ours to clean up, so nothing goes in the session file — crash
-            # recovery must never offer to stop a pod someone else started.
+    def can_start(self) -> bool:
+        return runpod_api.have_key()
+
+    def limit_message(self) -> str:
+        """Why no new run may start because of a spend limit, or ""."""
+        per, total = self._limits()
+        if self._over_total():
+            return (f"The pods have used ${self.session_spend:.2f} of the ${total:.2f} total limit for this "
+                    "session, so no new runs are being started.\n\nRaise the total limit in Settings, or press "
+                    "Start Pods to begin a new count.")
+        if self._slots and not self.servers() and self.why_none() == "limit":
+            return (f"Every pod in use has reached the ${per:.2f} spend limit, so no new runs are being "
+                    "started.\n\nRaise the limit in Settings to keep going.")
+        return ""
+
+    def set_run(self, pod_id: str, run: tuple[str, RunProgress] | None):
+        """What this pod is rendering now; None once its run has ended, which
+        is when a stop that was waiting for it happens."""
+        slot = self._slots.get(pod_id)
+        if slot is None:
             return
-        try:
-            with open(self._session_path(), "w", encoding="utf-8") as f:
-                json.dump({"pod_id": pod_id, "left_running": left_running}, f)
-        except OSError:
-            pass
-
-    def leave_running(self):
-        """The exit prompt's "leave it running": mark the session file so the
-        next launch knows this was a choice, not a crash, and says so."""
-        if self._pod_id and self._owned:
-            self._remember(self._pod_id, owned=True, left_running=True)
-
-    def _forget(self):
-        self._pod_id = ""
-        self._owned = False
-        self._idle_timer.stop()
-        self._idle_deadline = 0.0
-        try:
-            self._session_path().unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    def _retrying(self) -> bool:
-        return self._retry_deadline > 0
-
-    def _refresh_button(self):
-        running = bool(self._pod_id)
-        if self._retrying() and not running:
-            self._btn.setText("Stop Retrying")
+        slot.run = run
+        if run is not None:
+            self._worked = True
+            slot.idle_deadline = 0.0
+        elif slot.gone:
+            del self._slots[pod_id]
+        elif slot.stop_after:
+            self._stop(slot, "its last video is done")
         else:
-            self._btn.setText("Stop Pod" if running else "Start Pod")
-        self._btn.setEnabled(self._start_worker is None and self._stop_worker is None)
-        if not running and not self._retrying():
-            self._spend_lbl.setText("")
-            self._status_dot.setText("")
+            self._check_limits()
+        self._refresh()
+
+    def show_down(self, pod_id: str, down: bool):
+        slot = self._slots.get(pod_id)
+        if slot is not None and slot.down != down:
+            slot.down = down
+            if down:
+                self._poll()            # is the pod itself still there?
+            self._refresh()
+
+    def set_use(self, pod_id: str, use: bool):
+        """Tick or untick a pod."""
+        slot = self._slots.get(pod_id)
+        if slot is None or slot.use == use:
+            return
+        slot.use = use
+        slot.idle_deadline = 0.0
+        if use:
+            self._check_limits()
+        self._refresh()
+        self.servers_changed.emit()
+
+    def settle(self):
+        """The runs have been handed out. A pod left with nothing to do starts
+        its idle countdown, so it doesn't bill until the slowest one is done.
+        Not before the first run: you may still be writing prompts."""
+        minutes = int(self._config.get("runpod_idle_stop_min", 0) or 0)
+        coming = self._work_coming()
+        for slot in self._slots.values():
+            idle = (minutes > 0 and slot.use and slot.run is None and not slot.stopping and not slot.gone
+                    and not coming and (self._worked or slot.down))
+            if not idle:
+                slot.idle_deadline = 0.0
+            elif not slot.idle_deadline:
+                slot.idle_deadline = time.time() + minutes * 60
+                self.log.emit(f"RunPod: {slot.name} has nothing to do; it stops at "
+                              f"{time.strftime('%H:%M', time.localtime(slot.idle_deadline))} ({minutes} min) "
+                              "unless it gets a run")
+        self._refresh()
+
+    def settings_changed(self):
+        self._check_limits()
+        self._refresh()
+        self.servers_changed.emit()
+
+    # ------------------------------------------------------------------ #
+    # Joining and leaving
+    # ------------------------------------------------------------------ #
+
+    def _base_dir(self) -> Path:
+        return Path(self._config.get("_base_dir", str(app_dir())))
+
+    def _save_session(self):
+        write_session(self._base_dir() / SESSION_FILE, self._ours)
+
+    def _join(self, record: dict, url: str = "", owned: bool = True, answers: bool = False):
+        """Connect a pod and switch to RunPod mode. answers: its GPU and its
+        ComfyUI have both been checked."""
+        pod_id = record["id"]
+        if pod_id in self._slots:
+            return
+        url = url or runpod_api.proxy_url(pod_id)
+        slot = PodSlot(pod_id, url, record.get("name") or pod_id, owned, record=record,
+                       gpu_ok=answers or runpod_api.gpu_state(record) == "ok")
+        slot.base_spend = slot.spend             # spent before this session had it
+        # Kept in the order from Settings, so the best pod is offered work first.
+        order = list(self._config.get("runpod_pod_order", []) or [])
+        self._slots = {s.id: s for s in sorted(
+            [*self._slots.values(), slot], key=lambda s: order.index(s.id) if s.id in order else len(order))}
+        self.vanished = False
+        if owned:
+            self._ours[pod_id] = False
+            self._save_session()
+        self._config.set("mode", "runpod")
+        self._point_config_at_a_pod()
+        self._config.save()
+        self.joined.emit(pod_id, answers)
+        self._refresh()
+        self.servers_changed.emit()
+        self._poll()
+
+    def _point_config_at_a_pod(self):
+        """The saved URL is what the LoRA list is fetched from: keep it on a
+        pod that is up."""
+        urls = [s.url for s in self._slots.values() if not s.gone]
+        if urls and self._config.get("runpod_url", "") not in urls:
+            self._config.set("runpod_url", urls[0])
+
+    def _leave(self, slot: PodSlot, vanished: bool = False):
+        """The pod isn't running any more."""
+        self._retired += slot.session_spend
+        slot.base_spend = slot.spend
+        self._ours.pop(slot.id, None)
+        self._save_session()
+        if slot.run is not None:
+            slot.gone = True                     # its line goes when its run has been handed back
+        else:
+            self._slots.pop(slot.id, None)
+        self._point_config_at_a_pod()
+        self.vanished = vanished and not self._in_use()
+        self._refresh()
+        self.servers_changed.emit()
 
     # ------------------------------------------------------------------ #
     # Launch
     # ------------------------------------------------------------------ #
 
+    @property
+    def max_servers(self) -> int:
+        try:
+            n = int(self._config.get("runpod_max_servers", 2) or 1)
+        except (TypeError, ValueError):
+            n = 2
+        return min(max(n, 1), MAX_SERVERS)
+
+    def _on_max_changed(self, value: int):
+        self._config.set("runpod_max_servers", value)
+        self._config.save()
+
+    def _in_use(self) -> int:
+        """Pods that fill a place: a ticked one that is staying."""
+        return len([s for s in self._slots.values() if s.use and not (s.gone or s.stopping or s.stop_after)])
+
     def check_on_launch(self):
-        """Pods on launch: show whatever is running — this app's pod from last
-        time, or ones started elsewhere (the Chain Automator, the console) —
-        with live status, and let the user use one, start another or stop
-        one. Only when nothing is up does the plain "start a pod?" prompt run."""
+        """The app has just opened: offer the pods that are up (this app's from
+        last time, or started elsewhere), and to start some."""
         if not runpod_api.have_key():
             return
-        session_id, left_running = self._read_session()
+        self._ours = read_session(self._base_dir() / SESSION_FILE)
         try:
-            pods = runpod_api.list_pods()
+            running = self._running()
         except runpod_api.RunPodError as e:
             self.log.emit(f"RunPod: couldn't list pods ({e})")
             return
-        # A pod stopped from the chooser can read RUNNING for a few seconds
-        # after the request is accepted; never offer it again this launch.
-        running = [p for p in self._running_pods(pods, session_id)
-                   if p.get("id") not in self._stopped_at_launch]
-        if session_id and session_id not in {p.get("id") for p in running}:
-            self._forget()          # the pod this app had is gone — nothing to recover
-            session_id = ""
-        if running:
-            if session_id or self._config.is_runpod():
-                self._choose_running(running, session_id, left_running)
-                return
+        up = {p.get("id") for p in running}
+        self._ours = {pid: left for pid, left in self._ours.items() if pid in up}
+        self._save_session()
+        if running and not self._ours and not self._config.is_runpod():
             names = ", ".join(p.get("name") or p.get("id", "?") for p in running)
-            self.log.emit(f"RunPod: {names} running (started outside the app) — in Local mode, so not used")
+            self.log.emit(f"RunPod: {names} running (started outside the app). In Local mode, so not used")
             return
-        if not self._config.get("runpod_auto_prompt", True):
-            return
-        ans = QMessageBox.question(
-            self, "RunPod",
-            "Start a RunPod pod for this session?\n\n"
-            "Your pods will be tried in order and the first available one used.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.start_chain()
-
-    def can_start(self) -> bool:
-        return runpod_api.have_key()
+        if running or self._config.get("runpod_auto_prompt", True):
+            self._choose_or_say(running, "Start RunPod pods for this session?")
 
     def launch_for_runs(self):
-        """Create was pressed in RunPod mode and no pod answers. Same flow as
-        at launch, minus the "start a pod?" question (Create already said so):
-        pick from the pods that are up, else try them all in order. How it
-        went arrives through launch_ended."""
-        if self._start_worker is not None:
+        """Runs are waiting and no pod is connected. Pods that are up are
+        offered first, otherwise it starts them without asking (Create already
+        said so). Pods arrive through `joined`, no pods through launch_ended."""
+        self.vanished = False
+        if self._start_worker is not None or self._asking:
             return                      # already on it; its outcome will follow
-        if self._retrying():
+        if self._retry_deadline:
             self.launch_ended.emit("retrying")
             return
         try:
-            pods = runpod_api.list_pods()
+            running = self._running()
         except runpod_api.RunPodError as e:
             self.log.emit(f"RunPod: couldn't list pods ({e})")
             QMessageBox.warning(self, "RunPod", f"Couldn't reach RunPod to start a pod:\n\n{e}")
             self.launch_ended.emit("stopped")
             return
-        if self._pod_id:
-            pod = next((p for p in pods if p.get("id") == self._pod_id), {})
-            if runpod_api.gpu_state(pod) in ("ok", "pending"):
-                # Our pod is up, ComfyUI on it just isn't answering yet.
-                self.start_chain(prefer=self._pod_id)
-                return
-            self.log.emit(f"RunPod: {self._pod_id} is no longer running")
-            self._forget()
-            self._refresh_button()
-        session_id, left_running = self._read_session()
-        running = [p for p in self._running_pods(pods, session_id)
-                   if p.get("id") not in self._stopped_at_launch]
         if not running:
-            self.start_chain()
-            return
-        self._choose_running(running, session_id, left_running)
-        if self._start_worker is not None:
-            return                      # "Start another pod"
-        if self._pod_id:
-            self.start_chain(prefer=self._pod_id)      # "Use selected": wait for its ComfyUI
+            self.start_pods(max(1, self.max_servers - self._in_use()))
         else:
+            self._choose_or_say(running)
+
+    def _choose_or_say(self, running: list[dict], question: str = ""):
+        if not self._choose(running, question):
             self.launch_ended.emit("stopped")
 
-    def _read_session(self) -> tuple[str, bool]:
-        """(pod id this app had last time, whether it was left running on purpose)."""
+    def _running(self) -> list[dict]:
+        """Pods on the account that are up and not connected, this app's first.
+        One that is still booting counts: it is on its way."""
+        just_stopped = {pid for pid, at in self._stopped.items() if time.time() - at < STOP_SETTLE}
+        pods = [p for p in runpod_api.list_pods()
+                if runpod_api.gpu_state(p) in ("ok", "pending")
+                and p.get("id") not in self._slots and p.get("id") not in just_stopped]
+        return sorted(pods, key=lambda p: p.get("id") not in self._ours)
+
+    def _choose(self, running: list[dict], question: str) -> bool:
+        """The pods dialog. True if it led to a pod, or to looking for one."""
+        ours = [p for p in running if p.get("id") in self._ours]
+        opener, notes = question, {}
+        if running:
+            n = len(running)
+            opener = f"{count(n, 'pod')} {'is' if n == 1 else 'are'} already running."
+            crashed = [p for p in ours if not self._ours[p["id"]]]
+            if crashed and not self._slots:
+                opener += " The app didn't shut down cleanly last time, so check that you still want " + (
+                    "it." if n == 1 else "them.")
+            for p in running:
+                notes[p["id"]] = ("started by this app" if p["id"] in self._ours else "started elsewhere")
+                if runpod_api.gpu_state(p) == "pending":
+                    notes[p["id"]] = "still booting"
+        elif self._slots:
+            opener = f"{self._in_use()} of at most {count(self.max_servers, 'pod')} in use."
+        dlg = PodsDialog(running, opener, notes, self.max_servers, self._in_use(), self._stop_unconnected, self)
+        self._asking = True
         try:
-            with open(self._session_path(), "r", encoding="utf-8") as f:
-                session = json.load(f)
-            return (session.get("pod_id") or "").strip(), bool(session.get("left_running"))
-        except (OSError, ValueError, AttributeError):
-            return "", False
-
-    def _skipped_still_running(self) -> dict | None:
-        """The first pod the launch chooser set aside ("start another") that is
-        still up with a GPU, or None."""
-        if not self._skip:
-            return None
-        try:
-            pods = runpod_api.list_pods()
-        except runpod_api.RunPodError:
-            return None
-        for pod in pods:
-            if pod.get("id") in self._skip and runpod_api.gpu_state(pod) == "ok":
-                return pod
-        return None
-
-    def _running_pods(self, pods: list[dict], session_id: str) -> list[dict]:
-        """Every pod that is up with a GPU — this app's pod first, then the one
-        the saved URL names, then the rest. A pod that is RUNNING but hasn't
-        reported its GPU yet is waited for (see _settled) rather than skipped."""
-        configured = runpod_api.pod_id_from_url(self._config.get("runpod_url", ""))
-        rank = {session_id: 0, configured: 1}
-        ordered = sorted(pods, key=lambda p: rank.get(p.get("id"), 2))
-        running = []
-        for pod in ordered:
-            if runpod_api.gpu_state(pod) in ("ok", "pending"):
-                settled = self._settled(pod)
-                if settled is not None:
-                    running.append(settled)
-        return running
-
-    def _settled(self, pod: dict | None) -> dict | None:
-        """The pod if it is (or within RUNTIME_GRACE becomes) healthy, else None.
-
-        RunPod flips a pod to RUNNING a few seconds before the container
-        reports in, and until it does the GPU list is missing. A pod that
-        was started moments before the app launched would read as unhealthy
-        and be skipped — and the launch flow would then offer to start
-        ANOTHER pod. So a pending pod is given the same grace the starter
-        gives one, with a small cancellable dialog so the UI stays alive."""
-        if pod is None:
-            return None
-        state = runpod_api.gpu_state(pod)
-        if state == "ok":
-            return pod
-        if state != "pending":
-            return None
-        pod_id = pod.get("id", "")
-        name = pod.get("name") or pod_id
-        self.log.emit(f"RunPod: {name} is RUNNING but hasn't reported its GPU yet — "
-                      f"giving it {runpod_api.RUNTIME_GRACE}s")
-        dlg = QProgressDialog(f"{name} is starting — waiting for its GPU to report…",
-                              "Skip", 0, 0, self)
-        dlg.setWindowTitle("RunPod")
-        dlg.setMinimumWidth(460)
-        dlg.setMinimumDuration(0)
-        dlg.show()
-        deadline = time.time() + runpod_api.RUNTIME_GRACE
-        next_poll = time.time() + runpod_api.RUNNING_INTERVAL
-        try:
-            while time.time() < deadline and not dlg.wasCanceled():
-                QApplication.processEvents()
-                if time.time() < next_poll:
-                    time.sleep(0.1)
-                    continue
-                next_poll = time.time() + runpod_api.RUNNING_INTERVAL
-                try:
-                    pod = runpod_api.get_pod(pod_id)
-                except runpod_api.RunPodError:
-                    continue
-                state = runpod_api.gpu_state(pod)
-                if state == "ok":
-                    return pod
-                if state != "pending":
-                    return None
+            accepted = dlg.exec()
         finally:
-            dlg.close()
-        self.log.emit(f"RunPod: {name} never reported a GPU — not using it")
-        return None
+            self._asking = False
+        if not accepted:
+            if running:
+                self.log.emit("RunPod: running pods left alone. The header button brings this list back")
+            return False
+        self._max_spin.setValue(dlg.max_servers)
+        if not self._new_count():
+            return False
+        picked, starts = dlg.picked, dlg.starts
+        for pod in running:
+            if pod["id"] in picked:
+                owned = pod["id"] in self._ours
+                self.log.emit(f"RunPod: using {pod.get('name') or pod['id']}, already running"
+                              + ("" if owned else ". It was started outside the app, so a spend limit won't stop it"))
+                self._join(pod, owned=owned)
+        if starts:
+            self.start_pods(starts)
+        return bool(picked or starts)
 
-    def _choose_running(self, running: list[dict], session_id: str, left_running: bool):
-        session_pod = next((p for p in running if p.get("id") == session_id), None)
-        if session_pod is not None:
-            name = session_pod.get("name") or session_id
-            opener = (f"You left {name} running when you last quit." if left_running
-                      else f"Video Creator Multi didn't shut down cleanly last time and {name} is still running.")
-        elif len(running) == 1:
-            opener = (f"{running[0].get('name') or running[0].get('id')} is already running "
-                      f"— started outside this app (the Chain Automator, the console…).")
-        else:
-            opener = (f"{len(running)} pods are already running — started outside this app "
-                      f"(the Chain Automator, the console…).")
-        configured = runpod_api.pod_id_from_url(self._config.get("runpod_url", ""))
-        dlg = RunningPodDialog(running, opener, session_id=session_id, configured_id=configured,
-                               parent=self)
-        dlg.exec()
-        choice, pod_id = dlg.choice, dlg.selected_id
-        pod = next((p for p in running if p.get("id") == pod_id), None)
-        name = (pod or {}).get("name") or pod_id
-        if choice == "use" and pod is not None:
-            owned = pod_id == session_id
-            self._adopt(pod_id, runpod_api.proxy_url(pod_id), owned=owned)
-            self.log.emit(
-                f"RunPod: using {name}, already running ({runpod_api.spend_summary(pod)})"
-                + ("" if owned else " — started outside the app, so it won't be stopped automatically")
-                + (f". Connection switched from {configured or 'the previous URL'} to this pod."
-                   if pod_id != configured else ""))
-        elif choice == "start":
-            self._skip = {p.get("id") for p in running}
-            self.log.emit(f"RunPod: leaving {', '.join(p.get('name') or p.get('id', '?') for p in running)} "
-                          f"to whatever is using it — starting another pod")
-            self.start_chain()
-        elif choice == "stop" and pod is not None:
-            ok = runpod_api.stop_pod(pod_id)
-            self.log.emit(f"RunPod: {name} " + ("stopped" if ok else "could NOT be stopped"))
-            if not ok:
-                QMessageBox.warning(self, "RunPod",
-                                    f"Couldn't stop {name}. Stop it in the RunPod console so it "
-                                    "doesn't keep billing.")
-            if pod_id == session_id:
-                self._forget()
-            self._stopped_at_launch.add(pod_id)
-            self.check_on_launch()      # whatever is still up, or the plain prompt
-        else:
-            self.log.emit("RunPod: running pod(s) left alone — use the header button to start one")
-
-    # ------------------------------------------------------------------ #
-    # Start / stop
-    # ------------------------------------------------------------------ #
+    def _stop_unconnected(self, pod_id: str) -> bool:
+        """The dialog's Stop button, for a pod this session isn't using."""
+        ok = runpod_api.stop_pod(pod_id)
+        self.log.emit(f"RunPod: {pod_id} " + ("stopped" if ok else "could NOT be stopped"))
+        if ok:
+            self._stopped[pod_id] = time.time()
+            self._ours.pop(pod_id, None)
+            self._save_session()
+        return ok
 
     def _on_button(self):
-        if self._pod_id:
-            self.stop_pod()
-        elif self._retrying():
+        if self._retry_deadline:
             self.cancel_retry("cancelled")
-        else:
-            self.start_chain()
-
-    def start_chain(self, quiet: bool = False, prefer: str = ""):
-        """prefer: a pod to try (or, if it is up, use) ahead of the saved order."""
-        if self._start_worker is not None:
             return
-        self._chain_reported = False
-        self._quiet = quiet
         if not runpod_api.have_key():
             QMessageBox.warning(self, "No API key",
                                 f"Add your RunPod key to {runpod_api.KEY_FILE_NAME} next to the app.")
             return
+        try:
+            running = self._running()
+        except runpod_api.RunPodError as e:
+            QMessageBox.warning(self, "RunPod", f"Couldn't reach RunPod:\n\n{e}")
+            return
+        want = self.max_servers - self._in_use()
+        if running or want < 1:
+            self._choose_or_say(running)
+        elif self._new_count():
+            self.start_pods(want)
 
-        order = list(self._config.get("runpod_pod_order", []) or [])
-        if prefer:
-            order = [prefer] + [p for p in order if p != prefer]
-        gpu_order = list(self._config.get("runpod_gpu_order", []) or [])
-        # Pods the launch chooser said to leave alone (in use by another app)
-        # stay out of every sweep this session, retries included.
-        skip = set(self._skip)
-        if not quiet:
-            # A retry sweep every 10 minutes must not throw a modal dialog over
-            # whatever you're doing, so only the manual path gets one.
-            self._progress = QProgressDialog("Looking for an available pod…", "Cancel", 0, 0, self)
-            self._progress.setWindowTitle("Starting RunPod")
-            self._progress.setMinimumWidth(460)
-            self._progress.setMinimumDuration(0)
-            self._progress.canceled.connect(self._cancel_start)
+    def _new_count(self) -> bool:
+        """Past the total limit, starting pods means starting a new count: ask."""
+        if not self._over_total():
+            return True
+        _per, total = self._limits()
+        ans = QMessageBox.question(
+            self, "Total spend limit reached",
+            f"The pods have used ${self.session_spend:.2f} of the ${total:.2f} total limit.\n\n"
+            "Start counting again from $0.00 and go on?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return False
+        self._retired = 0.0
+        self._total_warned = False
+        for slot in self._slots.values():
+            slot.base_spend = slot.spend
+        self._check_limits()
+        return True
 
-        self._start_worker = PodStartWorker(order, gpu_order, skip=skip)
-        self._start_worker.log.connect(self._on_progress)
-        self._start_worker.ready.connect(self._on_ready)
-        self._start_worker.exhausted.connect(self._on_exhausted)
-        self._start_worker.failed.connect(self._on_failed)
-        self._start_worker.finished.connect(self._start_finished)
-        self._start_worker.start()
-        self._refresh_button()
+    def start_pods(self, want: int):
+        """Bring up as many as `want` more pods, in the background."""
+        if self._start_worker is not None or want < 1:
+            return
+        w = PodStartWorker(list(self._config.get("runpod_pod_order", []) or []), want,
+                           list(self._config.get("runpod_gpu_order", []) or []), skip=set(self._slots))
+        w.log.connect(self._on_start_log)
+        w.ready.connect(self._on_ready)
+        w.ended.connect(self._on_ended)
+        w.failed.connect(self._on_failed)
+        w.finished.connect(self._start_finished)
+        self._start_worker = w
+        self._start_result: tuple[int, str, str] | None = None      # (came up, misses, error)
+        self.log.emit(f"RunPod: looking for {'a pod' if want == 1 else f'up to {want} pods'}")
+        self.strip.set_status(f"Starting {'a pod' if want == 1 else f'up to {want} pods'}…")
+        w.start()
+        self._refresh()
 
-    def _cancel_start(self):
+    def cancel_start(self):
         if self._start_worker is not None:
             self._start_worker.cancel()
+            self.strip.set_status("Cancelling, and stopping any pod that was still starting…")
+        self.cancel_retry("cancelled", tell=False)
 
-    def _on_progress(self, msg: str):
-        if self._progress is not None:
-            self._progress.setLabelText(msg)
+    def _on_start_log(self, msg: str):
+        w = self._start_worker
+        if w is not None and not w.cancelled:
+            self.strip.set_status(f"Starting pods  ·  {msg.strip()}")
         self.log.emit(msg)
 
-    def _close_progress(self):
-        if self._progress is not None:
-            self._progress.close()
-            self._progress = None
-
-    def _start_finished(self):
-        self._start_worker = None
-        self._close_progress()
-        self._refresh_button()
-        if not self._chain_reported:    # cancelled: the worker ends without a word
-            if self._retrying():
-                self._schedule_next()
-            else:
-                self.launch_ended.emit("stopped")
-
-    def _adopt(self, pod_id: str, url: str, owned: bool = True):
-        """Point the app at this pod and switch to RunPod mode."""
-        self._remember(pod_id, owned)
-        self._warned = False
-        self._stop_when_idle = False
-        self._config.set("runpod_url", url)
-        self._config.set("mode", "runpod")
-        self._config.save()
-        self.server_changed.emit()
-        self._refresh_button()
-        self._poll()
-
-    def _on_ready(self, pod_id: str, url: str):
-        self._chain_reported = True
-        was_retrying = self._retrying()
-        self._retry_deadline = 0.0
-        self._retry_timer.stop()
-        # Waiting on the pod already connected doesn't change who started it.
-        self._adopt(pod_id, url, owned=self._owned if pod_id == self._pod_id else True)
-        self.log.emit(f"RunPod: {pod_id} ready at {url}")
-        if was_retrying:
+    def _on_ready(self, pod_id: str, url: str, record: dict):
+        name = record.get("name") or pod_id
+        self.log.emit(f"RunPod: {name} is ready")
+        if self._retry_deadline:
             # You walked away expecting this, so make some noise and come to
-            # the front — the pod is billing from now on.
+            # the front. The pod is billing from now on.
+            self._retry_deadline = 0.0
+            self._retry_timer.stop()
             self._alert()
             win = self.window()
             win.raise_()
             win.activateWindow()
-        self.launch_ended.emit("ready")
+        self._join(record, url, answers=True)
+
+    def _on_ended(self, came_up: int, misses: str):
+        self._start_result = (came_up, misses, "")
+
+    def _on_failed(self, error: str):
+        self._start_result = (0, "", error)
+
+    def _start_finished(self):
+        """The starter is done; every pod it got has joined by now."""
+        w, self._start_worker = self._start_worker, None
+        if w is None:
+            return
+        came_up, misses, error = self._start_result or (0, "", "")
+        cancelled, stuck = w.cancelled, dict(w.stuck)
+        _retire(w)
+        self.strip.set_status("")
+        self._refresh()
+        if stuck:
+            self._ours.update({pid: False for pid in stuck})     # so the next launch brings it up too
+            self._save_session()
+            box = QMessageBox(QMessageBox.Icon.Warning, "A pod is still running",
+                              f"{count(len(stuck), 'pod')} started but didn't work, and could not be stopped: "
+                              f"{', '.join(stuck.values())}.\n\nStop it in the RunPod console so it doesn't keep billing.",
+                              QMessageBox.StandardButton.Ok, self)
+            box.setWindowModality(Qt.WindowModality.NonModal)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            box.show()
+        if came_up:
+            return
+        if error:
+            # A key or rate-limit problem: every later try would fail the same
+            # way, so stop trying rather than nagging every ten minutes.
+            if self._retry_deadline:
+                self.cancel_retry("RunPod returned an error", tell=False)
+                self._alert()
+            QMessageBox.warning(self, "RunPod", error)
+            self.launch_ended.emit("stopped")
+        elif cancelled:
+            self.log.emit("RunPod: cancelled")
+            self.launch_ended.emit("stopped")
+        elif self._retry_deadline:
+            self.log.emit("RunPod: still nothing free")
+            self._schedule_next()
+        elif self._in_use():
+            self.log.emit(f"RunPod: no more pods are available, so it carries on with {self._in_use()}")
+        else:
+            self._none_available(misses)
 
     # ------------------------------------------------------------------ #
     # Keep trying
     # ------------------------------------------------------------------ #
 
     def _alert(self):
-        if not self._config.get("alert_sound_enabled", True):
-            return
-        alerts.play(self._config.get("alert_sound_path", ""))
+        if self._config.get("alert_sound_enabled", True):
+            alerts.play(self._config.get("alert_sound_path", ""))
 
-    def begin_retry(self):
-        window_min = int(self._config.get("runpod_retry_window_min", 120) or 120)
-        self._retry_deadline = time.time() + window_min * 60
-        self.log.emit(f"RunPod: every pod busy — retrying every "
-                      f"{int(self._config.get('runpod_retry_interval_min', 10) or 10)} min "
-                      f"until {time.strftime('%H:%M', time.localtime(self._retry_deadline))}")
-        self._schedule_next()
-        self.launch_ended.emit("retrying")
+    def _none_available(self, misses: str):
+        """Nothing could be started and nothing is connected."""
+        interval = int(self._config.get("runpod_retry_interval_min", 10) or 10)
+        window = int(self._config.get("runpod_retry_window_min", 120) or 120)
+        per, total = self._limits()
+        guard = ("Pods that free up will start and begin billing while you're away. Your spend limit "
+                 "will stop them." if per > 0 or total > 0 else
+                 "WARNING: no spend limit is set, so pods found while you're away will run until you stop "
+                 "them. Set one in Settings first.")
+        left_alone = runpod_api.LEFT_ALONE in misses
+        box = QMessageBox(self)
+        box.setWindowTitle("No pods available")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(
+            "None of your stopped pods can start right now.\n\n"
+            "This usually means the machines they're pinned to have their GPUs rented out.\n\n"
+            + ("A pod that is already running was left alone; you can use that one instead.\n\n" if left_alone else "")
+            + f"Keep trying every {interval} min for the next {window // 60}h {window % 60:02d}m, and alert you "
+              f"when any free up?\n\n{guard}")
+        if misses:
+            box.setDetailedText(misses)     # per pod, so "all busy" can be told from one odd error
+        use_btn = box.addButton("Use a Running Pod…", QMessageBox.ButtonRole.YesRole) if left_alone else None
+        retry_btn = box.addButton("Keep Trying", QMessageBox.ButtonRole.AcceptRole)
+        local_btn = box.addButton("Switch to Local", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(use_btn or retry_btn)
+        self._asking = True
+        try:
+            box.exec()
+        finally:
+            self._asking = False
+        clicked = box.clickedButton()
+        if use_btn is not None and clicked is use_btn:
+            self.launch_for_runs()
+        elif clicked is retry_btn:
+            self._retry_deadline = time.time() + window * 60
+            self.log.emit(f"RunPod: every pod is busy. Trying again every {interval} min until "
+                          f"{time.strftime('%H:%M', time.localtime(self._retry_deadline))}")
+            self._schedule_next()
+            self.launch_ended.emit("retrying")
+        elif clicked is local_btn:
+            self._config.set("mode", "local")
+            self._config.save()
+            self.servers_changed.emit()
+            self.launch_ended.emit("local")
+        else:
+            self.launch_ended.emit("stopped")
 
-    def cancel_retry(self, why: str = ""):
-        if not self._retrying():
+    def cancel_retry(self, why: str, tell: bool = True):
+        if not self._retry_deadline:
             return
         self._retry_deadline = 0.0
         self._retry_timer.stop()
-        self.log.emit(f"RunPod: stopped retrying{f' ({why})' if why else ''}")
-        self._refresh_button()
-        self.launch_ended.emit("stopped")
+        self.log.emit(f"RunPod: stopped retrying ({why})")
+        if self._start_worker is not None:
+            self._start_worker.cancel()          # a try is going on; it reports when it is done
+        elif tell:
+            self.launch_ended.emit("stopped")
+        self._refresh()
 
     def _schedule_next(self):
         remaining = self._retry_deadline - time.time()
@@ -616,310 +629,331 @@ class PodControl(QWidget):
             self._give_up()
             return
         interval = int(self._config.get("runpod_retry_interval_min", 10) or 10) * 60
-        # Don't overshoot the deadline by a whole interval.
-        wait = min(interval, remaining)
+        wait = min(interval, remaining)          # don't overshoot the deadline by a whole interval
         self._retry_timer.start(int(wait * 1000))
-        nxt = time.strftime("%H:%M", time.localtime(time.time() + wait))
-        until = time.strftime("%H:%M", time.localtime(self._retry_deadline))
-        self._status_dot.setText(f"<span style='color:{COLORS['warning']}'>●</span>")
-        self._spend_lbl.setText(
-            f"<span style='color:{COLORS['fg_primary']}'>retrying — next {nxt}, until {until}</span>")
-        self._refresh_button()
+        self._refresh()
 
     def _retry_tick(self):
-        if not self._retrying():
+        if not self._retry_deadline:
             return
         if time.time() >= self._retry_deadline:
             self._give_up()
-            return
-        self.start_chain(quiet=True)
+        elif self._in_use():                     # one was picked by hand meanwhile
+            self._retry_deadline = 0.0
+            self._refresh()
+        else:
+            self.start_pods(self.max_servers)
 
     def _give_up(self):
         self._retry_deadline = 0.0
         self._retry_timer.stop()
-        self.log.emit("RunPod: gave up — no pod became available in the retry window")
-        self._spend_lbl.setText("")
-        self._status_dot.setText("")
+        self.log.emit("RunPod: gave up, no pod became available in the retry window")
         self._alert()
-        self._refresh_button()
+        self._refresh()
         self.launch_ended.emit("stopped")
-
-    def _on_exhausted(self, summary: str):
-        self._chain_reported = True
-        self._close_progress()
-
-        # Mid-retry this fires every sweep; asking again each time would defeat
-        # the point of walking away from the machine.
-        if self._retrying():
-            self.log.emit("RunPod: still nothing free")
-            self._schedule_next()
-            return
-
-        interval = int(self._config.get("runpod_retry_interval_min", 10) or 10)
-        window = int(self._config.get("runpod_retry_window_min", 120) or 120)
-        limit = float(self._config.get("runpod_spend_limit", 0) or 0)
-        guard = (f"If one frees up it will start and begin billing while you're away — "
-                 f"your ${limit:.2f} spend limit will stop it."
-                 if limit > 0 else
-                 "WARNING: no spend limit is set, so a pod found while you're away will "
-                 "run until you stop it. Set one in Settings first.")
-
-        # "Start another" from the launch chooser left the running pod(s) out of
-        # the sweep. Nothing else came up, so offer the one that's still there
-        # rather than leaving the app with no pod until a restart.
-        fallback = self._skipped_still_running()
-        fb_name = (fallback or {}).get("name") or (fallback or {}).get("id", "")
-        keep = f"every {interval} min for the next {window // 60}h {window % 60:02d}m"
-
-        box = QMessageBox(self)
-        box.setWindowTitle("No pods available")
-        box.setIcon(QMessageBox.Icon.Question)
-        if fallback:
-            box.setText(
-                "None of your other pods are available to start — the machines they're "
-                "pinned to have their GPUs rented out right now.\n\n"
-                f"{fb_name} is still running ({runpod_api.spend_summary(fallback)}).\n\n"
-                f"Use {fb_name} — connect to it now.\n"
-                f"Keep Trying — look for another pod {keep}, and alert you if one frees up.\n\n"
-                f"{guard}")
-        else:
-            box.setText(
-                "None of your current pods are available to start.\n\n"
-                "This usually means the machines they're pinned to have their GPUs "
-                "rented out right now.\n\n"
-                f"Keep trying {keep}, and alert you if one frees up?\n\n{guard}")
-        if summary:
-            # Per-pod reasons, so "nothing available" can be told apart from
-            # "every attempt failed for the same unexpected reason".
-            box.setDetailedText(summary)
-        use_btn = (box.addButton(f"Use {fb_name}", QMessageBox.ButtonRole.YesRole)
-                   if fallback else None)
-        retry_btn = box.addButton("Keep Trying", QMessageBox.ButtonRole.AcceptRole)
-        local_btn = box.addButton("Switch to Local", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(use_btn or retry_btn)
-        box.exec()
-
-        if use_btn is not None and box.clickedButton() is use_btn:
-            pod_id = fallback.get("id")
-            self._skip.discard(pod_id)
-            session_id, _left = self._read_session()
-            owned = pod_id == session_id
-            self._adopt(pod_id, runpod_api.proxy_url(pod_id), owned=owned)
-            self.log.emit(f"RunPod: nothing else free — using {fb_name}, already running "
-                          f"({runpod_api.spend_summary(fallback)})")
-            self.launch_ended.emit("ready")
-        elif box.clickedButton() is retry_btn:
-            self.begin_retry()
-        elif box.clickedButton() is local_btn:
-            self._config.set("mode", "local")
-            self._config.save()
-            self.server_changed.emit()
-            self.launch_ended.emit("local")
-        else:
-            self.launch_ended.emit("stopped")
-
-    def _on_failed(self, msg: str):
-        self._chain_reported = True
-        self._close_progress()
-        # A Fatal is a key or rate-limit problem: every future sweep would fail
-        # the same way, so stop retrying rather than nagging every 10 minutes.
-        if self._retrying():
-            self.cancel_retry("RunPod returned an error")
-            self._alert()
-        QMessageBox.warning(self, "RunPod", msg)
-        self.launch_ended.emit("stopped")
-
-    def stop_pod(self, quiet: bool = False):
-        if not self._pod_id or self._stop_worker is not None:
-            return
-        pod_id = self._pod_id
-        self._stop_worker = PodStopWorker(pod_id)
-        self._stop_worker.done.connect(lambda pid, ok: self._on_stopped(pid, ok, quiet))
-        self._stop_worker.finished.connect(self._stop_finished)
-        self._stop_worker.start()
-        self._btn.setEnabled(False)
-
-    def _on_stopped(self, pod_id: str, ok: bool, quiet: bool):
-        self.log.emit(f"RunPod: {pod_id} " + ("stopped" if ok else "could NOT be stopped"))
-        if ok:
-            self._forget()
-            self.server_changed.emit()
-        elif not quiet:
-            QMessageBox.warning(self, "RunPod",
-                                f"Couldn't stop {pod_id}. Stop it in the RunPod console so it "
-                                "doesn't keep billing.")
-
-    def _stop_finished(self):
-        self._stop_worker = None
-        self._refresh_button()
 
     # ------------------------------------------------------------------ #
-    # Spend
+    # Stop, and the checkbox
+    # ------------------------------------------------------------------ #
+
+    def _on_use_changed(self, pod_id: str, use: bool):
+        slot = self._slots.get(pod_id)
+        if slot is None:
+            return
+        per, total = self._limits()
+        if use and slot.owned and (runpod_api.limit_state(slot.record, per) == "over" or self._over_total()):
+            # Ticking it would only make the limit stop it.
+            self._refresh()
+            QMessageBox.information(self, "Spend limit reached",
+                                    f"{slot.name} can't take runs: a spend limit has been reached. Raise it in "
+                                    "Settings first. The pod keeps running.")
+            return
+        self.set_use(pod_id, use)
+        if use:
+            self.log.emit(f"RunPod: {slot.name} is ticked, so it takes runs again")
+        else:
+            self.log.emit(f"RunPod: {slot.name} is unticked. "
+                          + ("It finishes this video and then takes no more. " if slot.run is not None else "")
+                          + "It keeps running, and billing, until you stop it")
+
+    def _on_stop_clicked(self, pod_id: str):
+        slot = self._slots.get(pod_id)
+        if slot is None or slot.stopping or slot.gone:
+            return
+        if slot.run is None:
+            self._stop(slot, "you pressed Stop", quiet=False)
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(f"Stop {slot.name}?")
+        box.setText(f"{slot.name} is still rendering {slot.run[0]}.")
+        box.setInformativeText("Stop Now: the video goes back to the front of the queue and starts over on "
+                               "another pod.\nAfter This Video: the pod finishes it, then stops.")
+        after = box.addButton("After This Video", QMessageBox.ButtonRole.AcceptRole)
+        now = box.addButton("Stop Now", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(after)
+        box.exec()
+        if self._slots.get(pod_id) is not slot or slot.stopping or slot.gone:
+            return                               # it went away while this was open
+        if box.clickedButton() is now:
+            if slot.run is not None:
+                self.release_run.emit(pod_id)
+            self._stop(slot, "you pressed Stop", quiet=False)
+        elif box.clickedButton() is after:
+            if slot.run is None:                 # finished while this was open
+                self._stop(slot, "you pressed Stop", quiet=False)
+                return
+            slot.stop_after = True
+            self.log.emit(f"RunPod: {slot.name} stops after this video")
+            self._refresh()
+            self.servers_changed.emit()
+
+    def _stop(self, slot: PodSlot, why: str, quiet: bool = True, vanished: bool = False):
+        """quiet: nobody is waiting for this one, so a failure goes to the log
+        and is tried again, instead of a pop-up. vanished: the pod broke, so
+        waiting runs should look for another one."""
+        if slot.stopping or slot.id in self._stop_workers:
+            return
+        slot.stopping = True
+        slot.idle_deadline = 0.0
+        self.log.emit(f"RunPod: stopping {slot.name} ({why})")
+        w = PodStopWorker(slot.id)
+        self._stop_workers[slot.id] = w
+        w.done.connect(lambda pid, ok: self._on_stopped(pid, ok, quiet, vanished))
+        w.finished.connect(lambda pid=slot.id: _retire(self._stop_workers.pop(pid)))
+        w.start()
+        self._refresh()
+        self.servers_changed.emit()
+
+    def _on_stopped(self, pod_id: str, ok: bool, quiet: bool, vanished: bool):
+        slot = self._slots.get(pod_id)
+        if slot is None:
+            return
+        self.log.emit(f"RunPod: {slot.name} " + ("stopped" if ok else "could NOT be stopped"))
+        if ok:
+            self._stopped[pod_id] = time.time()
+            self._leave(slot, vanished)
+            return
+        slot.stopping = slot.stop_after = False
+        self._refresh()
+        self.servers_changed.emit()
+        if not quiet:
+            QMessageBox.warning(self, "RunPod", f"Couldn't stop {slot.name}. Stop it in the RunPod console so it "
+                                                "doesn't keep billing.")
+
+    # ------------------------------------------------------------------ #
+    # Once a minute: still there, and what has it cost?
     # ------------------------------------------------------------------ #
 
     def _poll(self):
-        if not self._pod_id or self._start_worker is not None:
+        if not self._slots:
             return
-        try:
-            pod = runpod_api.get_pod(self._pod_id)
-        except runpod_api.RunPodError:
-            return                      # transient; try again next tick
-        state = runpod_api.gpu_state(pod)
-        if state == "pending":
-            return                      # RUNNING, GPU report not in yet - next tick
-        if state != "ok":
-            # Stopped from the console, or lost its GPU underneath us.
-            self.log.emit(f"RunPod: {self._pod_id} is no longer running")
-            self._forget()
-            self.server_changed.emit()
-            self._refresh_button()
+        if self._poller is not None:
+            self._poll_again = True
             return
+        self._poll_started = time.time()
+        self._poll_again = False
+        self._poller = PodListWorker()
+        self._poller.done.connect(self._on_polled)
+        self._poller.balance.connect(self._on_balance)
+        self._poller.finished.connect(self._poll_finished)
+        self._poller.start()
 
-        limit = float(self._config.get("runpod_spend_limit", 0) or 0)
-        warn_at = float(self._config.get("runpod_spend_warn_fraction", 0.8) or 0.8)
-        state = runpod_api.limit_state(pod, limit, warn_at)
-        summary = runpod_api.spend_summary(pod)
+    def _poll_finished(self):
+        w, self._poller = self._poller, None
+        if w is not None:
+            _retire(w)
+        if self._poll_again:
+            self._poll()
 
-        dot = {"warn": COLORS["warning"], "over": COLORS["error"]}.get(state, COLORS["success"])
-        if limit > 0:
-            left = runpod_api.projected_runtime(pod, limit)
-            summary += (f" / ${limit:.2f}  |  {runpod_api.format_duration(left)} left"
-                        if left else f" / ${limit:.2f}  |  limit reached")
-        if self._balance:
-            summary += f"  |  balance ${self._balance['balance']:.2f}"
-        if self._idle_deadline:
-            summary += "  |  idle, stops " + time.strftime("%H:%M", time.localtime(self._idle_deadline))
-        self._status_dot.setText(f"<span style='color:{dot}'>●</span>")
-        self._spend_lbl.setText(f"<span style='color:{COLORS['fg_primary']}'>{summary}</span>")
-
-        rate = runpod_api.hourly_cost(pod)
-        tip = [f"{pod.get('name') or self._pod_id}",
-               f"${rate:.2f}/hr — ${runpod_api.spend_so_far(pod):.2f} of compute so far",
-               "Storage bills separately and is not counted here."]
-        if self._balance:
-            tip.append("Account " + runpod_api.balance_summary(self._balance)
-                       + "  (whole account: every pod + storage)")
-        self._fetch_balance()
-        if limit > 0:
-            left = runpod_api.projected_runtime(pod, limit)
-            when = time.strftime("%H:%M", time.localtime(time.time() + left))
-            tip.insert(2, f"${limit:.2f} limit reached about {when}"
-                          if left else f"${limit:.2f} limit reached")
-        self._spend_lbl.setToolTip("\n".join(tip))
-
-        if state == "warn" and not self._warned:
-            self._warned = True
-            left = runpod_api.projected_runtime(pod, limit)
-            self.log.emit(f"RunPod: ${runpod_api.spend_so_far(pod):.2f} of ${limit:.2f} spent — "
-                          f"about {runpod_api.format_duration(left)} of GPU time left")
-        elif state == "over":
-            self._hit_limit(pod)
-
-    def _fetch_balance(self):
-        """Refresh the account balance on a thread; the next poll shows it."""
-        from ui.pod_worker import BalanceWorker
-        if self._balance_worker is not None:
-            return
-        self._balance_worker = BalanceWorker()
-        self._balance_worker.done.connect(self._balance_fetched)
-        self._balance_worker.finished.connect(self._balance_worker_finished)
-        self._balance_worker.start()
-
-    def _balance_worker_finished(self):
-        self._balance_worker = None
-
-    def _balance_fetched(self, info: dict, error: str):
+    def _on_balance(self, info: dict, _error: str):
         if info:
             self._balance = info
+            self._refresh()
 
-    def _hit_limit(self, pod: dict):
-        if not self._owned:
-            # Block new runs, but don't stop a pod the user started themselves —
-            # handing their machine back to the pool is not ours to decide.
-            if not self._stop_when_idle:
-                self._stop_when_idle = True
-                self.log.emit(f"RunPod: spend limit reached (${runpod_api.spend_so_far(pod):.2f}). "
-                              "No new runs will start. This pod was started outside the app, "
-                              "so stop it yourself when you're done.")
+    def _on_polled(self, pods: list, error: str):
+        if error:
+            return                               # transient; try again next minute
+        by_id = {p.get("id"): p for p in pods}
+        for slot in self.slots:
+            if slot.joined_at > self._poll_started or slot.stopping or slot.gone:
+                continue                         # this list is older than what is known already
+            pod = by_id.get(slot.id, {})
+            state = runpod_api.gpu_state(pod)
+            if state == "ok":
+                slot.record = pod
+                if not slot.gpu_ok:
+                    slot.gpu_ok = True
+                    self.servers_changed.emit()
+            elif state == "none" and slot.owned:
+                # Up without a GPU: it bills, and would render on the CPU.
+                self._stop(slot, "it lost its GPU", vanished=True)
+            elif state != "pending":
+                self.log.emit(f"RunPod: {slot.name} is no longer running")
+                self._leave(slot, vanished=True)
+            elif not slot.gpu_ok and time.time() - slot.joined_at > runpod_api.RUNTIME_GRACE:
+                self.log.emit(f"RunPod: {slot.name} never reported a GPU, so it isn't used. It is still running")
+                self._leave(slot, vanished=True)
+        self._check_limits()
+        self._refresh()
+
+    def _tick(self):
+        if not self._slots:
             return
-        if self._stop_when_idle:
-            if not self._is_busy():
-                self._stop_when_idle = False
-                self.log.emit("RunPod: spend limit reached — stopping the pod")
-                self.stop_pod(quiet=True)
-            return
-        self._stop_when_idle = True
-        if self._is_busy():
-            self.log.emit(f"RunPod: spend limit of ${float(self._config.get('runpod_spend_limit', 0)):.2f} "
-                          "reached — finishing this run, then stopping the pod")
+        now = time.time()
+        for slot in self.slots:
+            if slot.idle_deadline and now >= slot.idle_deadline:
+                slot.idle_deadline = 0.0
+                if slot.use and slot.run is None and not self._work_coming():
+                    self._stop(slot, "idle")
+        if any(not s.gpu_ok for s in self._slots.values()) and now - self._poll_started > 5:
+            self._poll()
+        self.strip.show_pods(self.slots)
+
+    # ------------------------------------------------------------------ #
+    # Spend limits
+    # ------------------------------------------------------------------ #
+
+    def _limits(self) -> tuple[float, float]:
+        """(per pod, all pods together) in USD; 0 = off."""
+        return (float(self._config.get("runpod_spend_limit", 0) or 0),
+                float(self._config.get("runpod_total_limit", 0) or 0))
+
+    @property
+    def session_spend(self) -> float:
+        """What all pods together have cost while this app had them."""
+        return self._retired + sum(s.session_spend for s in self._slots.values())
+
+    def _over_total(self) -> bool:
+        _per, total = self._limits()
+        return total > 0 and self.session_spend >= total
+
+    def _check_limits(self):
+        """A pod past a limit takes no more runs and stops when it is free. Two
+        exceptions: a pod started outside the app isn't this app's to stop, and
+        an unticked one is in use for something else."""
+        per, total = self._limits()
+        warn_at = float(self._config.get("runpod_spend_warn_fraction", 0.8) or 0.8)
+        over_total, spent = self._over_total(), self.session_spend
+        if total > 0 and not over_total and spent >= total * warn_at and not self._total_warned:
+            self._total_warned = True
+            self.log.emit(f"RunPod: ${spent:.2f} of the ${total:.2f} total limit is spent")
+        changed = False
+        for slot in self.slots:
+            if slot.gone or slot.stopping:
+                continue
+            state = runpod_api.limit_state(slot.record, per, warn_at)
+            if state == "warn" and not slot.warned:
+                slot.warned = True
+                left = runpod_api.projected_runtime(slot.record, per)
+                self.log.emit(f"RunPod: {slot.name} has used ${slot.spend:.2f} of its ${per:.2f} limit, about "
+                              f"{runpod_api.format_duration(left)} left")
+            over = state == "over" or over_total
+            if over != slot.limit_hit:
+                slot.limit_hit = over
+                changed = True
+                if over:
+                    which = f"its ${per:.2f} limit" if state == "over" else f"the ${total:.2f} total limit"
+                    then = ("it is unticked, so it is left running" if not slot.use else
+                            "it takes no more runs, but was started outside the app, so stop it yourself"
+                            if not slot.owned else "it stops after this video" if slot.run is not None
+                            else "it stops now")
+                    self.log.emit(f"RunPod: {slot.name} has reached {which}: {then}")
+            if slot.limit_hit and slot.owned and slot.use and slot.run is None:
+                self._stop(slot, "spend limit")
+        if changed:
+            self.servers_changed.emit()
+
+    # ------------------------------------------------------------------ #
+    # On screen
+    # ------------------------------------------------------------------ #
+
+    def _refresh(self):
+        self.strip.show_pods(self.slots)
+        starting = self._start_worker is not None
+        self._btn.setText("Stop Retrying" if self._retry_deadline else "Add Pods" if self._slots else "Start Pods")
+        self._btn.setEnabled(bool(self._retry_deadline) or not starting)
+        self._btn.setToolTip("" if self._retry_deadline else
+                             "Start pods until Max servers are up, in the order from Settings.\n"
+                             "Pods that are already running are offered first.")
+        if self._slots:
+            self._show_spend()
+        elif self._retry_deadline:
+            nxt = time.time() + max(self._retry_timer.remainingTime(), 0) / 1000
+            when = "now" if starting else time.strftime("%H:%M", time.localtime(nxt))
+            until = time.strftime("%H:%M", time.localtime(self._retry_deadline))
+            self._set_status("warning", f"Retrying: next {when}, until {until}")
         else:
-            self._stop_when_idle = False
-            self.log.emit("RunPod: spend limit reached — stopping the pod")
-            self.stop_pod(quiet=True)
+            self._set_status("", "")
 
-    def over_limit(self) -> bool:
-        """main_window asks before starting a new run."""
-        return self._stop_when_idle
+    def _set_status(self, colour: str, text: str, tip: str = ""):
+        self._spend_lbl.setText(f"<span style='color:{COLORS[colour]}'>●</span> {text}" if text else "")
+        self._spend_lbl.setToolTip(tip)
+        self._spend_lbl.setVisible(bool(text))
 
-    def run_finished(self):
-        """Called when a generation ends, so a deferred stop can happen now."""
-        if self._stop_when_idle and not self._is_busy():
-            self._stop_when_idle = False
-            self.log.emit("RunPod: spend limit reached — stopping the pod")
-            self.stop_pod(quiet=True)
-
-    # ------------------------------------------------------------------ #
-    # Idle stop
-    # ------------------------------------------------------------------ #
-
-    def start_idle_timer(self):
-        """The last run finished and nothing is queued (the progress bar reads
-        DONE): count down the Settings idle time, then stop the pod so an
-        overnight queue that ends early doesn't bill for hours. Applies to any
-        connected pod — it's an opt-in setting, like answering Yes on quit."""
-        minutes = int(self._config.get("runpod_idle_stop_min", 0) or 0)
-        if minutes <= 0 or not self._pod_id or self._is_busy():
-            return
-        self._idle_deadline = time.time() + minutes * 60
-        self._idle_timer.start(minutes * 60_000)
-        self.log.emit(f"RunPod: queue finished — the pod stops at "
-                      f"{time.strftime('%H:%M', time.localtime(self._idle_deadline))} "
-                      f"({minutes} min) unless another run starts")
-
-    def cancel_idle_timer(self):
-        """A run started, so the pod is working again."""
-        if not self._idle_deadline:
-            return
-        self._idle_timer.stop()
-        self._idle_deadline = 0.0
-        self.log.emit("RunPod: new run started — idle stop cancelled")
-
-    def _idle_tick(self):
-        self._idle_deadline = 0.0
-        if not self._pod_id or self._is_busy():
-            return
-        minutes = int(self._config.get("runpod_idle_stop_min", 0) or 0)
-        self.log.emit(f"RunPod: idle for {minutes} min — stopping {self._pod_id}")
-        self.stop_pod(quiet=True)
+    def _show_spend(self):
+        per, total = self._limits()
+        slots = self.slots
+        spent = self.session_spend
+        rate = sum(runpod_api.hourly_cost(s.record) for s in slots if not s.gone)
+        text = f"${spent:.2f}" + (f" of ${total:.2f}" if total > 0 else "") + f"  ·  ${rate:.2f}/hr"
+        if self._balance:
+            text += f"  ·  balance ${self._balance['balance']:.2f}"
+        over = self._over_total() or any(s.limit_hit and s.use for s in slots)
+        warn = self._total_warned or any(s.warned for s in slots)
+        tip = [f"All pods together this session: ${spent:.2f} of compute. Storage bills separately."]
+        if total > 0:
+            tip.append(f"Total limit ${total:.2f}" + (
+                f", reached in about {runpod_api.format_duration(int((total - spent) / rate * 3600))}"
+                if rate > 0 and spent < total else ""))
+        if per > 0:
+            tip.append(f"Each pod stops at ${per:.2f}")
+        if self._balance:
+            tip.append("Account " + runpod_api.balance_summary(self._balance) + "  (every pod, and storage)")
+        self._set_status("error" if over else "warning" if warn else "success", text, "\n".join(tip))
 
     # ------------------------------------------------------------------ #
     # Exit
     # ------------------------------------------------------------------ #
 
-    def shutdown(self):
-        """Stop the pod synchronously — the app is closing, so a QThread would
-        be torn down before it ever sent the request."""
-        self._timer.stop()
-        self._retry_timer.stop()
-        self._idle_timer.stop()
-        self._retry_deadline = 0.0
-        if self._start_worker is not None:
-            self._start_worker.cancel()
-            self._start_worker.wait(3000)
-        # Only called after the user answers Yes on the quit prompt, so an
-        # adopted pod (started outside the app) is stopped too — their call.
-        if not self._pod_id:
-            return
-        runpod_api.stop_pod(self._pod_id)
-        self._forget()
+    def ask_on_quit(self) -> list[str] | None:
+        """Which pods to stop on the way out; None = don't quit. Ticked pods
+        are suggested, pods started elsewhere too; an unticked one isn't."""
+        slots = [s for s in self._slots.values() if not s.gone]
+        if not slots or not self._config.get("runpod_auto_stop_on_exit", True):
+            return []
+        notes = {s.id: "not used by the queue" if not s.use else "" if s.owned else "started elsewhere" for s in slots}
+        dlg = QuitPodsDialog([{**s.record, "id": s.id, "name": s.name} for s in slots], notes,
+                             {s.id for s in slots if s.use}, self)
+        return dlg.stop if dlg.exec() else None
+
+    def shutdown(self, stop: list[str]) -> list[str]:
+        """The app is closing: stop these pods, and any that was still
+        starting. Waits for RunPod's answer, because nothing is left to do it
+        later. Returns the names of pods that could not be stopped."""
+        for timer in (self._poll_timer, self._tick_timer, self._retry_timer):
+            timer.stop()
+        ids = set(stop)
+        w = self._start_worker
+        if w is not None:
+            w.cancel()
+            w.wait(QUIT_WAIT_MS)
+            ids |= set(w.in_flight) | (set(w.came_up) - set(self._slots))
+        ids -= {pid for pid, s in self._slots.items() if s.gone}
+        failed = []
+        if ids:
+            with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+                for pid, ok in zip(ids, pool.map(runpod_api.stop_pod, ids)):
+                    if ok:
+                        self._ours.pop(pid, None)
+                    else:
+                        failed.append(pid)
+        # What is still up was left up on purpose, except what wouldn't stop:
+        # the next launch says which is which.
+        self._ours = {pid: pid not in failed and (left or pid in self._slots) for pid, left in self._ours.items()}
+        self._ours.update({pid: False for pid in failed if pid not in self._slots or self._slots[pid].owned})
+        self._save_session()
+        for t in [*self._stop_workers.values(), *([self._poller] if self._poller is not None else [])]:
+            t.wait(5000)
+        return [self._slots[pid].name if pid in self._slots else pid for pid in failed]

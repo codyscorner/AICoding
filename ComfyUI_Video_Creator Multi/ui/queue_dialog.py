@@ -1,6 +1,6 @@
 """Queue viewer: what's running now and what's lined up behind it.
 
-ComfyUI runs one prompt at a time, so every tab shares a single queue. Pile a
+Each server renders one video at a time, and they all take from one queue. Pile a
 few runs on while switching between Image → Video and Text → Video and the
 count alone ("3 queued") stops being enough to tell whether the thing you're
 about to click is already in there — this lists each waiting run with the
@@ -50,7 +50,7 @@ QHeaderView::section {{
     font-weight: bold;
 }}
 """
-RUNNING_ROW = -1          # Qt.UserRole marker for the "running now" row
+RUNNING_ROW = -1          # Qt.UserRole marker for a "running now" row
 
 
 class QueueDialog(QDialog):
@@ -80,8 +80,8 @@ class QueueDialog(QDialog):
         self._heading.setObjectName("header")
         lay.addWidget(self._heading)
 
-        hint = QLabel("ComfyUI runs one prompt at a time — everything below waits its turn, "
-                      "whichever tab it was started from.")
+        hint = QLabel("Every server takes the next run as soon as it is free, whichever tab it was "
+                      "started from.")
         hint.setObjectName("subtitle")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -144,14 +144,16 @@ class QueueDialog(QDialog):
 
     # ------------------------------------------------------------------ #
 
-    def set_items(self, running, queued: list):
-        """running: the RunRequest in progress (or None); queued: the ones
-        waiting, in the order they'll run."""
+    def set_items(self, running: list, queued: list):
+        """running: (RunRequest, server name) for every run going on; queued:
+        the ones waiting, in the order they'll run."""
         keep = self._selected_index()
         self._tree.clear()
 
-        if running is not None:
-            item = self._make_item("▶", running, "running now")
+        for req, where in running:
+            item = self._make_item("▶", req, f"running on {where}" if where else "running now")
+            if where:
+                item.setText(0, f"▶ {where}")
             font = item.font(0)
             font.setBold(True)
             for col in range(len(COLS)):
@@ -167,8 +169,8 @@ class QueueDialog(QDialog):
             self._tree.addTopLevelItem(item)
 
         n = len(queued)
-        if running is not None:
-            self._heading.setText(f"1 running  ·  {n} waiting" if n else "1 running  ·  queue empty")
+        if running:
+            self._heading.setText(f"{len(running)} running  ·  " + (f"{n} waiting" if n else "queue empty"))
         else:
             self._heading.setText(f"Nothing running  ·  {n} waiting" if n else "Queue is empty")
         self._clear_btn.setEnabled(n > 0)
@@ -238,18 +240,18 @@ class QueueDialog(QDialog):
 
     def _sync_buttons(self):
         index = self._selected_index()
-        # The running row can't be reordered or dropped — cancel it from the
-        # tab that owns it, where the log and progress bar are.
+        # A running row can't be reordered or dropped — cancel it from its
+        # pod's line or the tab that owns it.
         pending = index is not None and index >= 0
-        last = self._tree.topLevelItemCount() - (2 if self._has_running() else 1)
+        last = self._tree.topLevelItemCount() - self._running_rows() - 1
         self._remove_btn.setEnabled(pending)
         self._up_btn.setEnabled(pending and index > 0)
         self._down_btn.setEnabled(pending and index < last)
         self._next_btn.setEnabled(pending and index > 0)
 
-    def _has_running(self) -> bool:
-        return (self._tree.topLevelItemCount() > 0
-                and self._tree.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole) == RUNNING_ROW)
+    def _running_rows(self) -> int:
+        return sum(self._tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole) == RUNNING_ROW
+                   for i in range(self._tree.topLevelItemCount()))
 
     def _emit_remove(self):
         index = self._selected_index()

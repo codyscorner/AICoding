@@ -114,3 +114,9 @@ File Rename Mover/combo_arrow_*.png
 File Rename Mover/config.json
 File Rename Mover/main_templates.json
 File Rename Mover/Filemove_templates.json
+
+# Video Creator / Video Creator Multi: the user's scene texts, and backups of settings and key files
+**/scenes.json
+**/api_keys*.json.bak
+**/*_config*.json.bak
+**/scenes*.json.bak

@@ -308,7 +308,7 @@ class SettingsDialog(QDialog):
         self._pod_list.setFixedHeight(196)
         self._pod_list.setToolTip("The real chain order: pods are tried top to bottom.\n"
                                   "▲▼ moves a pod anywhere in the list.\n"
-                                  "A pod that is already running is still reused before any is started.\n"
+                                  "Several are started at once, up to Max servers in the main window.\n"
                                   "Existing pods only — never created or terminated.\n"
                                   "Double-click a pod to point the RunPod URL at it.")
         self._pod_list.itemDoubleClicked.connect(self._use_pod)
@@ -339,7 +339,20 @@ class SettingsDialog(QDialog):
         self._spend_limit.setSpecialValueText("off")
         self._spend_limit.setValue(float(config.get("runpod_spend_limit", 0) or 0))
         limit_row.addWidget(self._spend_limit)
-        limit_row.addWidget(QLabel("per pod run — 0 = off"))
+        limit_row.addWidget(QLabel("per pod,"))
+        self._total_limit = QDoubleSpinBox()
+        self._total_limit.setRange(0.0, 10000.0)
+        self._total_limit.setDecimals(2)
+        self._total_limit.setPrefix("$ ")
+        self._total_limit.setSpecialValueText("off")
+        self._total_limit.setValue(float(config.get("runpod_total_limit", 0) or 0))
+        self._total_limit.setToolTip(
+            "What all pods together may cost while the app is open; 0 = off.\n"
+            "At the limit no new runs start, and each pod stops after the video it is on.\n"
+            "Unticked pods count too, but aren't stopped.\n"
+            "Compute only, and it can only act while the app is running.")
+        limit_row.addWidget(self._total_limit)
+        limit_row.addWidget(QLabel("all pods — 0 = off"))
         limit_row.addStretch()
         pl.addLayout(limit_row)
 
@@ -352,17 +365,19 @@ class SettingsDialog(QDialog):
         self._idle_stop.setSpecialValueText("off")
         self._idle_stop.setValue(int(config.get("runpod_idle_stop_min", 0) or 0))
         self._idle_stop.setToolTip(
-            "When the last run finishes (DONE) and nothing is queued, stop the connected pod "
-            "after this long.\n"
-            "A new run cancels the countdown. Only works while the app is running.")
+            "A pod that has run out of work is stopped after this long, even while other pods "
+            "are still busy.\n"
+            "A new run cancels the countdown. Unticked pods are never stopped. "
+            "Only works while the app is running.")
         idle_row.addWidget(self._idle_stop)
-        idle_row.addWidget(QLabel("after the queue finishes — 0 = off"))
+        idle_row.addWidget(QLabel("after a pod runs out of work — 0 = off"))
         idle_row.addStretch()
         pl.addLayout(idle_row)
 
         # As a tooltip rather than a label: the right column is full at 1080p,
         # and a wrapped note here pushes the group past its allocation.
         self._spend_limit.setToolTip(
+            "What one pod may cost each time it is started; it then stops after the video it is on.\n"
             "Compute only — storage bills separately.\n"
             "A safety net, not a hard cap: it can only act while the app is running, "
             "so a crash or reboot leaves the pod up.")
@@ -404,10 +419,10 @@ class SettingsDialog(QDialog):
         pl.addLayout(sound_row)
 
         self._pod_prompt = QCheckBox("Ask on launch")
-        self._pod_prompt.setToolTip("Offer to start a pod each time the app opens")
+        self._pod_prompt.setToolTip("Offer to start pods each time the app opens")
         self._pod_prompt.setChecked(bool(config.get("runpod_auto_prompt", True)))
-        self._pod_autostop = QCheckBox("Stop pod on exit")
-        self._pod_autostop.setToolTip("When quitting with a pod connected, ask whether to stop it or leave it running")
+        self._pod_autostop = QCheckBox("Ask to stop pods on exit")
+        self._pod_autostop.setToolTip("When quitting with pods connected, ask which ones to stop and which to leave running")
         self._pod_autostop.setChecked(bool(config.get("runpod_auto_stop_on_exit", True)))
         checks = QHBoxLayout()
         checks.addWidget(self._pod_prompt)
@@ -981,6 +996,7 @@ class SettingsDialog(QDialog):
         self._list_worker.start()
 
     def _list_worker_finished(self):
+        self._list_worker.wait()        # see _model_check_finished in main_window
         self._list_worker = None
 
     def _balance_fetched(self, info: dict, error: str):
@@ -1165,6 +1181,7 @@ class SettingsDialog(QDialog):
         c.set("runpod_gpu_order", self._current_gpu_order())
         c.set("runpod_pod_order", self._current_pod_order())
         c.set("runpod_spend_limit", float(self._spend_limit.value()))
+        c.set("runpod_total_limit", float(self._total_limit.value()))
         c.set("runpod_idle_stop_min", int(round(self._idle_stop.value() / 10) * 10))
         c.set("runpod_auto_prompt", bool(self._pod_prompt.isChecked()))
         c.set("runpod_auto_stop_on_exit", bool(self._pod_autostop.isChecked()))

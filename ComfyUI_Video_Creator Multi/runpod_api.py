@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from typing import Callable
 
@@ -70,6 +71,15 @@ COMFY_INTERVAL = 5
 
 # Be polite to the ~60 req/min budget when walking several candidates.
 CANDIDATE_DELAY = 2.0
+# ...and when several pods start at once: their status checks share this many.
+CHECKS_PER_MINUTE = 40
+LOST_CHECKS = 5             # failed status checks in a row before a starting pod is given up
+
+# Between tries to stop a pod that is only just coming up.
+STOP_RETRY = 5
+
+# In wake_pods' list of reasons: a pod that is up but wasn't picked.
+LEFT_ALONE = "already running, left alone"
 
 # RunPod has no machine-readable "out of capacity" code — a 400 carries both
 # rule violations and capacity exhaustion, separated only by human-readable
@@ -93,6 +103,14 @@ class RunPodError(Exception):
 
 class Unavailable(RunPodError):
     """This particular pod can't run right now — try the next candidate."""
+
+
+class NotStarted(Unavailable):
+    """RunPod refused the start, so there is certainly nothing to stop."""
+
+
+class StillRunning(Unavailable):
+    """The pod came up wrong and could not be stopped again: it is billing."""
 
 
 class Fatal(RunPodError):
@@ -605,7 +623,7 @@ def start_pod(pod_id: str, key: str | None = None, session: requests.Session | N
 
     # Everything else is about THIS pod, so move on to the next candidate.
     if r.status_code == 404:
-        raise Unavailable("no longer exists on this account")
+        raise NotStarted("no longer exists on this account")
 
     if r.status_code == 400:
         # This request carries no variable parameters — just {"action":"start"}
@@ -613,17 +631,16 @@ def start_pod(pod_id: str, key: str | None = None, session: requests.Session | N
         # mean "you sent something malformed". In practice it is capacity.
         # The marker list only buys a tidier message, never the decision.
         detail = _detail(r)
-        raise Unavailable(detail if detail else "no capacity on that machine right now")
+        raise NotStarted(detail if detail else "no capacity on that machine right now")
 
     if r.status_code == 422:
-        raise Unavailable(f"rejected by RunPod: {_detail(r)}")
+        raise NotStarted(f"rejected by RunPod: {_detail(r)}")
 
     if r.status_code == 409:
         # The action wasn't legal for the current state — nearly always because
         # the pod is already running or mid-start from an earlier attempt.
         pod = get_pod(pod_id, session=s)
         if gpu_state(pod) == "none":
-            stop_pod(pod_id, session=s)
             raise Unavailable("already running with no GPU")
         return pod   # "pending" is wait_running's job, not a verdict
 
@@ -651,12 +668,12 @@ def start_pod(pod_id: str, key: str | None = None, session: requests.Session | N
 def wait_running(pod_id: str, session: requests.Session,
                  timeout: int = RUNNING_TIMEOUT,
                  log: Callable[[str], None] | None = None,
-                 should_cancel: Callable[[], bool] | None = None) -> dict:
+                 should_cancel: Callable[[], bool] | None = None,
+                 interval: float | None = None) -> dict:
     """Gate 1: the control plane says RUNNING *and* a GPU is actually attached.
-
-    Anything else stops the pod before raising, so a half-started pod is never
-    left billing in the background.
-    """
+    Raises if that doesn't happen; stopping the pod again is bring_up's job."""
+    interval = interval or RUNNING_INTERVAL
+    lost = 0
     log = log or (lambda _m: None)
     started = time.time()
     deadline = started + timeout
@@ -664,9 +681,16 @@ def wait_running(pod_id: str, session: requests.Session,
     running_since: float | None = None
     while time.time() < deadline:
         if should_cancel and should_cancel():
-            stop_pod(pod_id, session=session)
             raise Unavailable("cancelled")
-        pod = get_pod(pod_id, session=session)
+        try:
+            pod = get_pod(pod_id, session=session)
+        except Unavailable:
+            lost += 1                    # one lost answer says nothing about the pod
+            if lost >= LOST_CHECKS:
+                raise
+            time.sleep(interval)
+            continue
+        lost = 0
         status = pod.get("status", "?")
         if status != last:
             log(f"  {pod_id}: {status}")
@@ -682,14 +706,12 @@ def wait_running(pod_id: str, session: requests.Session,
                 # pod that is coming up fine.
                 if running_since is None:
                     running_since = time.time()
-                    deadline = max(deadline, running_since + RUNTIME_GRACE + RUNNING_INTERVAL)
+                    deadline = max(deadline, running_since + RUNTIME_GRACE + interval)
                     log(f"  {pod_id}: RUNNING, waiting for it to report its GPU...")
                 if time.time() - running_since < RUNTIME_GRACE:
-                    time.sleep(RUNNING_INTERVAL)
+                    time.sleep(interval)
                     continue
-                stop_pod(pod_id, session=session)
                 raise Unavailable(f"RUNNING but never reported a GPU within {RUNTIME_GRACE}s")
-            stop_pod(pod_id, session=session)
             raise Unavailable("started with no GPU attached — that machine's card is taken")
         # A pod that has just been told to start still reads EXITED for a few
         # seconds: the accepted action hasn't moved it yet. Believing that first
@@ -697,13 +719,12 @@ def wait_running(pod_id: str, session: requests.Session,
         # since RunPod carries on booting it, it turns up "available" moments
         # later, which is exactly the false negative this guard exists to stop.
         if status == "EXITED" and time.time() - started < EXITED_GRACE:
-            time.sleep(RUNNING_INTERVAL)
+            time.sleep(interval)
             continue
         if status in DEAD_STATES:
             raise Unavailable(f"fell back to {status}")
-        time.sleep(RUNNING_INTERVAL)
+        time.sleep(interval)
 
-    stop_pod(pod_id, session=session)
     raise Unavailable(f"still not running after {timeout}s")
 
 
@@ -740,6 +761,156 @@ def wait_comfy(pod_id: str, timeout: int = COMFY_TIMEOUT,
 # ---------------------------------------------------------------------- #
 # The chain
 # ---------------------------------------------------------------------- #
+
+def stop_for_sure(pod_id: str, session: requests.Session) -> bool:
+    """Stop a pod whose start was accepted, or may have been. RunPod can refuse
+    while the pod is still on its way up, so one try isn't enough."""
+    for attempt in range(4):
+        if attempt:
+            time.sleep(STOP_RETRY)
+        if stop_pod(pod_id, session=session):
+            return True
+        try:
+            if get_pod(pod_id, session=session).get("status") in DEAD_STATES:
+                return True
+        except (RunPodError, requests.RequestException, ValueError):
+            pass
+    return False
+
+
+def bring_up(pod_id: str, session: requests.Session,
+             log: Callable[[str], None] | None = None,
+             should_cancel: Callable[[], bool] | None = None,
+             interval: float | None = None) -> str:
+    """Start one pod and wait until its ComfyUI answers. Returns the URL.
+    Whatever goes wrong after the start (a cancel and a lost connection
+    included), the pod is stopped again, so it can't go on billing unnoticed."""
+    log = log or (lambda _m: None)
+    accepted = False
+    try:
+        start_pod(pod_id, session=session)
+        accepted = True
+        wait_running(pod_id, session, log=log, should_cancel=should_cancel, interval=interval)
+        return wait_comfy(pod_id, log=log, should_cancel=should_cancel)
+    except Exception as e:  # noqa: BLE001
+        if not accepted and isinstance(e, (NotStarted, Fatal)):
+            raise
+        log(f"  {pod_id}: {e}. Stopping it")
+        if not stop_for_sure(pod_id, session):
+            log(f"  {pod_id} COULD NOT BE STOPPED. Stop it in the RunPod console, it is billing")
+            raise StillRunning(f"{e}; it could NOT be stopped") from e
+        if isinstance(e, RunPodError):
+            raise
+        raise Unavailable(f"{type(e).__name__}: {e}") from e
+
+
+def wake_pods(pod_ids: list[str], want: int,
+              on_ready: Callable[[str, str, dict], None],
+              key: str | None = None,
+              log: Callable[[str], None] | None = None,
+              should_cancel: Callable[[], bool] | None = None,
+              misses_out: list[str] | None = None,
+              gpu_order: list[str] | None = None,
+              skip: set[str] | None = None,
+              in_flight: set[str] | None = None,
+              stuck_out: dict[str, str] | None = None) -> int:
+    """Bring up as many as ``want`` stopped pods, several at a time, in
+    priority order. ``on_ready(pod_id, url, record)`` is called (from a worker
+    thread) as each one comes up, so work can start before the rest are ready.
+    Returns how many did; fewer than asked for is a normal outcome.
+
+    A pod that is already up is never taken: this app didn't start it, so
+    something else may be using it. Those are only used when picked by hand.
+
+    ``in_flight`` holds the ids being started right now, for a caller that has
+    to clean up in a hurry; ``stuck_out`` gets {id: name} of the ones that came
+    up wrong and would not stop. Raises Fatal only if nothing came up.
+    """
+    log = log or (lambda _m: None)
+    cancelled = should_cancel or (lambda: False)
+    misses = misses_out if misses_out is not None else []
+    in_flight = in_flight if in_flight is not None else set()
+    skip = skip or set()
+
+    all_pods = list_pods(key)
+    pods = {p.get("id"): p for p in all_pods}
+    avail = gpu_availability(key)
+
+    def name(pid: str) -> str:
+        return pods[pid].get("name") or pid
+
+    candidates = []
+    for pid in resolve_order(all_pods, pod_ids, gpu_order, log=log):
+        pod = pods[pid]
+        if pid in skip:
+            continue
+        if pod.get("status") in ACTIVE_STATES:
+            log(f"{name(pid)} is already running and wasn't picked, so it is left alone")
+            misses.append(f"{name(pid)}: {LEFT_ALONE}")
+            continue
+        info = avail.get(gpu_id(pod), {})           # advisory: only an explicit NONE counts
+        if info.get("dc", {}).get(pod.get("dataCenterId")) == "NONE" or info.get("overall") == "NONE":
+            log(f"skipping {describe(pod)} — datacenter reports none free")
+            misses.append(f"{name(pid)}: datacenter reports none free")
+            continue
+        candidates.append(pid)
+
+    lock = threading.Lock()
+    waiting = iter(candidates)
+    ready: list[str] = []
+    fatal: list[Fatal] = []
+
+    def next_candidate() -> str | None:
+        with lock:
+            if cancelled() or fatal:
+                return None
+            pid = next(waiting, None)
+            if pid is not None:
+                in_flight.add(pid)
+            return pid
+
+    n_places = min(max(want, 0), len(candidates))
+    interval = max(RUNNING_INTERVAL, n_places * 60 / CHECKS_PER_MINUTE)
+
+    def fill_one_place():
+        """Works down the shared list until ONE pod is up, so the number of
+        these running is the most pods that can ever be started."""
+        session = _session(key)
+        while (pid := next_candidate()) is not None:
+            def say(msg: str, pid=pid):
+                log(msg.replace(pid, name(pid)))
+            try:
+                log(f"trying {describe(pods[pid])}")
+                url = bring_up(pid, session, log=say, should_cancel=cancelled, interval=interval)
+            except Unavailable as e:
+                if isinstance(e, StillRunning) and stuck_out is not None:
+                    stuck_out[pid] = name(pid)
+                log(f"{name(pid)} unavailable: {e}")
+                misses.append(f"{name(pid)}: {e}")
+            except Fatal as e:              # key or rate limit: try no more, let the others finish
+                fatal.append(e)
+                misses.append(f"{name(pid)}: {e}")
+            else:
+                ready.append(pid)
+                on_ready(pid, url, pods[pid])
+                return
+            finally:
+                in_flight.discard(pid)
+
+    places = [threading.Thread(target=fill_one_place, daemon=True) for _ in range(n_places)]
+    for t in places:
+        t.start()
+    for t in places:
+        t.join()
+
+    if fatal and not ready:
+        raise fatal[0]
+    if len(ready) < want and not cancelled():
+        log(f"{len(ready)} of {want} pod(s) came up:" if ready else "no pod could be started:")
+        for m in misses:
+            log(f"  {m}")
+    return len(ready)
+
 
 def wake_first_available(pod_ids: list[str],
                          key: str | None = None,
@@ -808,16 +979,7 @@ def wake_first_available(pod_ids: list[str],
 
         log(f"[{n}/{total}] trying {describe(pod)}")
         try:
-            start_pod(pod_id, session=session)
-            wait_running(pod_id, session, log=log, should_cancel=should_cancel)
-            try:
-                url = wait_comfy(pod_id, log=log, should_cancel=should_cancel)
-            except Unavailable:
-                # The pod is up with a GPU but ComfyUI never answered. Moving on
-                # without stopping it would leave it billing unnoticed.
-                log(f"  stopping {pod_id} — it is running but ComfyUI never came up")
-                stop_pod(pod_id, session=session)
-                raise
+            url = bring_up(pod_id, session, log=log, should_cancel=should_cancel)
             log(f"{pod_id} is up at {url}")
             return pod_id, url
         except Unavailable as e:
@@ -887,10 +1049,7 @@ def _main(argv: list[str]) -> int:
                     print(f"limit:   ${limit:.2f} -> {limit_state(pod, limit)}, "
                           f"{format_duration(left)} of GPU time left")
         elif cmd == "start" and args:
-            s = _session()
-            start_pod(args[0], session=s)
-            wait_running(args[0], s, log=print)
-            print(wait_comfy(args[0], log=print))
+            print(bring_up(args[0], _session(), log=print))
         elif cmd == "stop" and args:
             print("stopped" if stop_pod(args[0]) else "stop failed")
         elif cmd == "wake" and args:

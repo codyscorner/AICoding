@@ -7,6 +7,8 @@ video to a local folder.
 """
 
 import sys
+import time
+import traceback
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
@@ -16,7 +18,8 @@ from PyQt6.QtWidgets import QApplication
 from config import CONFIG_NAME, ConfigManager, app_dir
 from ui.main_window import MainWindow
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+ERROR_LOG = "video_creator_errors.log"
 
 # Own taskbar identity when run from source (python.exe would lend it Python's
 # icon). The EXE keeps Windows' default identity, its own path: an explicit ID
@@ -80,6 +83,21 @@ def _force_taskbar_icon(window, icon_path: Path):
         pass
 
 
+def _survive_errors(window, base: Path):
+    """Without this, PyQt ends the program at the first error in any button or
+    timer handler, and the pods would go on billing with nothing watching
+    them. Write it down, say so in the log, and carry on."""
+    def hook(kind, error, trace):
+        text = "".join(traceback.format_exception(kind, error, trace))
+        try:
+            with open(base / ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n{text}\n")
+            window.report_error(f"{kind.__name__}: {error}  (details in {ERROR_LOG})")
+        except Exception:  # noqa: BLE001 — this is the last resort, it must not fail itself
+            pass
+    sys.excepthook = hook
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("ComfyUI Video Creator Multi")
@@ -93,6 +111,7 @@ def main():
     config.set("_base_dir", str(base))
 
     window = MainWindow(config, VERSION)
+    _survive_errors(window, base)
     window.show()
     if icon:
         _force_taskbar_icon(window, icon)
