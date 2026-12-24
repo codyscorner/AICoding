@@ -1,6 +1,6 @@
-"""IMDB Photo Downloader — GUI v1.2.8"""
+"""IMDB Photo Downloader — GUI v1.2.9"""
 
-VERSION = "1.2.8"
+VERSION = "1.2.9"
 
 import csv
 import json
@@ -33,23 +33,27 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 
 MAX_RETRIES = 3
-RETRY_BACKOFF_BASE = 1.0  # seconds, doubles each retry
+RETRY_BACKOFF_BASE = 6.0  # seconds, doubles each retry
+
+IMDB_BASE = "https://www.imdb.com"
+
+# Pacing rule: never two requests within 5 seconds of each other.
+PAGE_GAP = (6.0, 14.0)         # between IMDB page loads
+SCROLL_GAP = (5.0, 8.0)        # between gallery scrolls (each one loads more photos)
+PHOTO_GAP = (5.0, 12.0, 7.0)   # between photo downloads: min, max, most common
+MAX_SCROLLS = 60
+
+GALLERY_TIMEOUT = 30.0         # seconds for the gallery to appear by itself
+HEADLESS = False               # tests only; the user must be able to see the window
+HUMAN_CHECK_TIMEOUT = 300.0    # seconds for the user to answer IMDB's human check
 
 
-def human_delay(lo: float, hi: float) -> None:
-    """Sleep a randomized interval instead of a fixed one. Uniform, identical
-    gaps between every request/scroll/download is itself a bot fingerprint on
-    top of the headless-Chromium signals; jittering pacing looks (and is)
-    less mechanical, and it's gentler on IMDB's servers too."""
-    time.sleep(random.uniform(lo, hi))
+class HumanCheckError(Exception):
+    """IMDB asked for a human check and nobody completed it."""
 
 
-def human_view_delay() -> None:
-    """Sleep like someone actually looking at a photo before deciding to save
-    it: never under 2s, usually 2-6s, occasionally lingering up to 10s. Used
-    between image downloads, where a fixed sub-second gap is an obvious tell
-    that cadence-monitoring can key on."""
-    time.sleep(random.triangular(2.0, 10.0, 4.0))
+class CancelledError(Exception):
+    """The user pressed Cancel while the gallery was being read."""
 
 # ------------------------------------------------------------------ #
 # Colors / style
@@ -140,12 +144,20 @@ DOWNLOAD_HEADERS = {
     ),
 }
 
+# IMDB's bot check (AWS WAF) page, as opposed to a gallery that is really empty.
+HUMAN_CHECK_MARKERS = ("captcha.awswaf.com", "confirm you are human")
+
+GALLERY_SELECTOR = "[data-testid^='mosaic-img']"
+
 # Path(__file__).parent resolves inside PyInstaller's ephemeral _MEI extraction
 # folder when frozen, not next to the persistent EXE, so settings never survive
 # a restart. Anchor to sys.executable's directory instead when frozen.
-SETTINGS_FILE = (
+APP_DIR = (
     Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
-) / "imdb_downloader_settings.json"
+)
+SETTINGS_FILE = APP_DIR / "imdb_downloader_settings.json"
+# Keeps IMDB's "this visitor passed the check" cookie between runs.
+BROWSER_PROFILE_DIR = APP_DIR / "browser_profile"
 
 
 # ------------------------------------------------------------------ #
@@ -154,7 +166,6 @@ SETTINGS_FILE = (
 
 DEFAULT_SETTINGS = {
     "root_dir": "",
-    "full_res_default": False,
     "window_w": 820,
     "window_h": 600,
 }
@@ -240,8 +251,18 @@ def imdb_url_for_id(imdb_id: str) -> str:
     return f"https://www.imdb.com/{base}/{imdb_id}/"
 
 
+def is_human_check(html: str) -> bool:
+    """True when IMDB answered with its "Let's confirm you are human" page."""
+    low = html.lower()
+    return any(marker in low for marker in HUMAN_CHECK_MARKERS)
+
+
 def parse_gallery_images(html: str) -> list[dict]:
-    """Extract (full_res_url, caption, mediaviewer_url) entries from a gallery page's HTML."""
+    """Extract (url, caption) entries from a gallery page's HTML.
+
+    Dropping the size part of a thumbnail's address gives the original upload,
+    so there is no need to open each photo's own page. (Those pages only offer
+    a copy resized to 1000 px wide.)"""
     soup = BeautifulSoup(html, "html.parser")
     found = []
     seen_urls = set()
@@ -253,24 +274,8 @@ def parse_gallery_images(html: str) -> list[dict]:
         if full in seen_urls:
             continue
         seen_urls.add(full)
-        caption = (img.get("alt") or "").strip()
-        mediaviewer_url = ""
-        link = img.find_parent("a")
-        if link:
-            href = link.get("href", "")
-            if "/mediaviewer/" in href:
-                mediaviewer_url = href
-        found.append({"url": full, "caption": caption, "mediaviewer_url": mediaviewer_url})
+        found.append({"url": full, "caption": (img.get("alt") or "").strip()})
     return found
-
-
-def extract_full_res_from_mediaviewer(html: str, fallback_url: str) -> str:
-    """Given a mediaviewer page's HTML, find the largest available image URL."""
-    soup = BeautifulSoup(html, "html.parser")
-    og = soup.find("meta", attrs={"property": "og:image"})
-    if og and og.get("content"):
-        return og["content"]
-    return fallback_url
 
 
 def write_manifest(out_dir: Path, rows: list[dict]) -> None:
@@ -311,16 +316,30 @@ class DownloadWorker(QThread):
     url_done    = pyqtSignal(int, int, int, str)  # downloaded, skipped, failed, out_dir
     finished    = pyqtSignal(int, int, int, str)  # aggregate downloaded, skipped, failed, last_out_dir
     error       = pyqtSignal(str)
+    human_check = pyqtSignal()                # IMDB is waiting for the user
 
-    def __init__(self, urls: list[str], root_dir: Path, full_res: bool = False):
+    def __init__(self, urls: list[str], root_dir: Path):
         super().__init__()
         self._urls = urls
         self._root_dir = root_dir
-        self._full_res = full_res
         self._cancelled = False
 
     def cancel(self):
         self._cancelled = True
+
+    def _pause(self, seconds: float, page=None) -> None:
+        """Wait, but notice Cancel within a quarter second. With a page, wait
+        through Playwright so the open browser keeps being serviced."""
+        end = time.monotonic() + seconds
+        while not self._cancelled:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            step = min(0.25, left)
+            if page is not None:
+                page.wait_for_timeout(step * 1000)
+            else:
+                time.sleep(step)
 
     def run(self):
         total_downloaded = total_skipped = total_failed = 0
@@ -330,6 +349,12 @@ class DownloadWorker(QThread):
             if self._cancelled:
                 self.log.emit("Cancelled.")
                 break
+
+            if qi > 1:
+                self._pause(random.uniform(*PAGE_GAP))
+                if self._cancelled:
+                    self.log.emit("Cancelled.")
+                    break
 
             self.url_started.emit(qi, len(self._urls), url)
 
@@ -341,6 +366,15 @@ class DownloadWorker(QThread):
 
             try:
                 title_name, images = self._scrape(imdb_id, id_type)
+            except CancelledError:
+                self.log.emit("Cancelled.")
+                break
+            except HumanCheckError as e:
+                # Asking again straight away only makes IMDB more suspicious.
+                self.error.emit(str(e))
+                if qi < len(self._urls):
+                    self.log.emit(f"Stopped - {len(self._urls) - qi} more URL(s) not tried.")
+                break
             except Exception as e:
                 self.error.emit(f"Scrape failed for {url}: {e}")
                 continue
@@ -379,7 +413,7 @@ class DownloadWorker(QThread):
                         status = "failed"
                         self.log.emit(f"[{i}/{total}] FAIL")
                     # Only pace after an actual request — skipped files never hit the network.
-                    human_view_delay()
+                    self._pause(random.triangular(*PHOTO_GAP))
 
                 manifest_rows.append({
                     "index": i,
@@ -402,106 +436,133 @@ class DownloadWorker(QThread):
 
         self.finished.emit(total_downloaded, total_skipped, total_failed, last_out_dir)
 
+    def _wait_for_gallery(self, page) -> bool:
+        """Wait until the photos are on the page. True = photos, False = none.
+
+        If IMDB asks for a human check, leave the browser window to the user
+        and wait for them; the page loads the gallery itself afterwards."""
+        deadline = time.monotonic() + GALLERY_TIMEOUT
+        asked = False
+        while True:
+            if self._cancelled:
+                raise CancelledError()
+            try:
+                if page.query_selector(GALLERY_SELECTOR):
+                    if asked:
+                        self.log.emit("Check passed - thank you. Carrying on.")
+                    return True
+                blocked = is_human_check(page.content())
+            except Exception:
+                if page.is_closed():
+                    raise HumanCheckError(
+                        "The browser window was closed before the photos loaded.")
+                blocked = False  # page is mid-reload; look again shortly
+            if blocked and not asked:
+                asked = True
+                deadline = time.monotonic() + HUMAN_CHECK_TIMEOUT
+                self.log.emit("👤 IMDB wants to confirm you are human.")
+                self.log.emit("     In the browser window, click Begin, then solve the picture puzzle. "
+                              "The download then continues by itself.")
+                self.human_check.emit()
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                if asked:
+                    raise HumanCheckError(
+                        "IMDB's human check was not completed. Wait a while, then try again.")
+                return False
+            self._pause(0.5, page)
+
+    def _collect(self, page) -> list[dict]:
+        """Scroll slowly to the bottom until no new photos load."""
+        entries = parse_gallery_images(page.content())
+        unchanged = 0
+        for _ in range(MAX_SCROLLS):
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            self._pause(random.uniform(*SCROLL_GAP), page)
+            if self._cancelled:
+                raise CancelledError()
+            latest = parse_gallery_images(page.content())
+            if len(latest) > len(entries):
+                unchanged = 0
+                self.log.emit(f"  {len(latest)} photos so far...")
+            else:
+                unchanged += 1
+            entries = latest
+            if unchanged == 2:
+                break
+        return entries
+
     def _scrape(self, imdb_id: str, id_type: str) -> tuple[str, list[dict]]:
         images: list[dict] = []
         title_name = imdb_id
         base = "name" if id_type == "name" else "title"
+        gallery = f"{IMDB_BASE}/{base}/{imdb_id}/mediaindex/"
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            context = browser.new_context(
-                user_agent=DOWNLOAD_HEADERS["User-Agent"],
+            # A visible, undisguised browser: when IMDB asks for a human, the
+            # user can see the question and answer it.
+            context = p.chromium.launch_persistent_context(
+                str(BROWSER_PROFILE_DIR),
+                headless=HEADLESS,
                 locale="en-US",
-                viewport={"width": 1280, "height": 900},
+                viewport={"width": 1280, "height": 800},
             )
-            # IMDB's AWS WAF bot-check inspects navigator.webdriver; headless
-            # Chromium sets it true by default, which triggers a CAPTCHA wall
-            # instead of the gallery. Masking it lets the real page load.
-            context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
-            page = context.new_page()
-            page.route("**/*.{woff,woff2,ttf,otf}", lambda r: r.abort())
-
-            self.log.emit("Opening IMDB media gallery...")
-            page.goto(f"https://www.imdb.com/{base}/{imdb_id}/mediaindex/",
-                      wait_until="domcontentloaded")
-            page.wait_for_timeout(random.randint(1600, 2800))
-
-            # Title
             try:
-                og = page.query_selector("meta[property='og:title']")
-                if og:
-                    raw = og.get_attribute("content") or ""
-                    title_name = raw.split(" - Photos")[0].strip()
-            except Exception:
-                pass
-            self.log.emit(f"Title: {title_name}")
+                page = context.pages[0] if context.pages else context.new_page()
 
-            # Page count
-            total_pages = 1
-            try:
-                nums = []
-                for el in page.query_selector_all("a.page-link, span.page-link"):
-                    try:
-                        nums.append(int(el.inner_text().strip()))
-                    except Exception:
-                        pass
-                if nums:
-                    total_pages = max(nums)
-            except Exception:
-                pass
-            self.log.emit(f"Gallery pages: {total_pages}")
+                self.log.emit("Opening IMDB media gallery (in a browser window - leave it open)...")
+                page.goto(gallery, wait_until="domcontentloaded")
+                if not self._wait_for_gallery(page):
+                    return title_name, []
 
-            def collect(pg):
-                # Scroll to bottom repeatedly to trigger lazy loading
-                prev_html = ""
-                for _ in range(20):
-                    pg.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    pg.wait_for_timeout(random.randint(650, 1400))
-                    html = pg.content()
-                    if html == prev_html:
-                        break  # no new images loaded
-                    prev_html = html
-                return parse_gallery_images(prev_html)
+                # Title
+                try:
+                    og = page.query_selector("meta[property='og:title']")
+                    if og:
+                        raw = og.get_attribute("content") or ""
+                        title_name = raw.split(" - Photos")[0].strip() or imdb_id
+                except Exception:
+                    pass
+                self.log.emit(f"Title: {title_name}")
 
-            entries = collect(page)
-            images.extend(entries)
-            self.log.emit(f"Page 1/{total_pages} — {len(entries)} images")
+                # Page count
+                total_pages = 1
+                try:
+                    nums = []
+                    for el in page.query_selector_all("a.page-link, span.page-link"):
+                        try:
+                            nums.append(int(el.inner_text().strip()))
+                        except Exception:
+                            pass
+                    if nums:
+                        total_pages = max(nums)
+                except Exception:
+                    pass
+                self.log.emit(f"Gallery pages: {total_pages}")
 
-            for pg_num in range(2, total_pages + 1):
-                if self._cancelled:
-                    break
-                page.goto(
-                    f"https://www.imdb.com/{base}/{imdb_id}/mediaindex/?page={pg_num}",
-                    wait_until="domcontentloaded"
-                )
-                entries = collect(page)
+                entries = self._collect(page)
                 images.extend(entries)
-                self.log.emit(f"Page {pg_num}/{total_pages} — {len(entries)} images")
-                human_delay(0.8, 2.2)
+                self.log.emit(f"Page 1/{total_pages} — {len(entries)} images")
 
-            if self._full_res:
-                self.log.emit("Fetching full-resolution images (visiting each photo page)...")
-                for entry in images:
+                for pg_num in range(2, total_pages + 1):
+                    self._pause(random.uniform(*PAGE_GAP), page)
                     if self._cancelled:
-                        break
-                    if not entry["mediaviewer_url"]:
+                        raise CancelledError()
+                    page.goto(f"{gallery}?page={pg_num}", wait_until="domcontentloaded")
+                    if not self._wait_for_gallery(page):
+                        self.log.emit(f"Page {pg_num}/{total_pages} — no photos appeared")
                         continue
-                    try:
-                        mv_url = entry["mediaviewer_url"]
-                        if mv_url.startswith("/"):
-                            mv_url = f"https://www.imdb.com{mv_url}"
-                        page.goto(mv_url, wait_until="domcontentloaded")
-                        page.wait_for_timeout(random.randint(350, 900))
-                        entry["url"] = extract_full_res_from_mediaviewer(page.content(), entry["url"])
-                    except Exception:
-                        pass  # keep gallery-resolution fallback already in entry["url"]
-
-            browser.close()
+                    entries = self._collect(page)
+                    images.extend(entries)
+                    self.log.emit(f"Page {pg_num}/{total_pages} — {len(entries)} images")
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass  # window already closed by the user
 
         # de-dupe by final url, preserving order
         deduped = []
@@ -588,20 +649,15 @@ class MainWindow(QMainWindow):
         self._url_edit.setFixedHeight(80)
         root.addWidget(self._url_edit)
 
-        # Full-resolution option + clear search results
-        full_res_row = QHBoxLayout()
-        self._full_res_chk = QCheckBox("Grab full-resolution images (slower — visits each photo page)")
-        self._full_res_chk.setStyleSheet(f"color: {FG_DIM};")
-        self._full_res_chk.setChecked(bool(self._settings.get("full_res_default", False)))
-        self._full_res_chk.toggled.connect(self._on_full_res_toggled)
+        # Clear search results
+        clear_row = QHBoxLayout()
         clear_results_btn = QPushButton("Clear List")
         clear_results_btn.setObjectName("browse_btn")
         clear_results_btn.setFixedWidth(110)
         clear_results_btn.clicked.connect(self._clear_search_results)
-        full_res_row.addWidget(self._full_res_chk)
-        full_res_row.addStretch()
-        full_res_row.addWidget(clear_results_btn)
-        root.addLayout(full_res_row)
+        clear_row.addStretch()
+        clear_row.addWidget(clear_results_btn)
+        root.addLayout(clear_row)
 
         # Root folder row
         root_row = QHBoxLayout()
@@ -717,10 +773,6 @@ class MainWindow(QMainWindow):
         self._url_edit.setPlainText(existing + sep + url)
         self._status.setText(f"Added: {url}")
 
-    def _on_full_res_toggled(self, checked: bool):
-        self._settings["full_res_default"] = checked
-        save_settings(self._settings)
-
     def _browse_root(self):
         current = self._root_edit.text().strip() or str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "Select Root Download Folder", current)
@@ -749,12 +801,13 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setEnabled(True)
         self._status.setText("Working...")
 
-        self._worker = DownloadWorker(urls, root_dir, full_res=self._full_res_chk.isChecked())
+        self._worker = DownloadWorker(urls, root_dir)
         self._worker.log.connect(self._on_log)
         self._worker.progress.connect(self._on_progress)
         self._worker.url_started.connect(self._on_url_started)
         self._worker.finished.connect(self._on_finished)
         self._worker.error.connect(self._on_error)
+        self._worker.human_check.connect(self._on_human_check)
         self._worker.start()
 
     def _cancel(self):
@@ -778,21 +831,24 @@ class MainWindow(QMainWindow):
     def _on_finished(self, downloaded: int, skipped: int, failed: int, out_dir: str):
         self._last_out_dir = Path(out_dir) if out_dir else None
         self._progress.setRange(0, 1)
-        self._progress.setValue(1)
+        self._progress.setValue(1 if downloaded + skipped else 0)
         self._go_btn.setEnabled(True)
         self._cancel_btn.setEnabled(False)
         self._status.setText(
             f"Done — Downloaded: {downloaded}  Skipped: {skipped}  Failed: {failed}"
         )
-        self._on_log(f"✅ Complete — {downloaded} downloaded, {skipped} skipped, {failed} failed")
+        icon, word = ("✅", "Complete") if downloaded + skipped else ("⚠", "Nothing downloaded")
+        self._on_log(f"{icon} {word} — {downloaded} downloaded, {skipped} skipped, {failed} failed")
         if out_dir:
             self._folder_link.setText(f"📁 {out_dir}  (click to open in Explorer)")
 
+    def _on_human_check(self):
+        self._status.setText("Waiting for you: click Begin and solve the picture puzzle in the browser window")
+        QApplication.alert(self)
+
     def _on_error(self, msg: str):
-        self._go_btn.setEnabled(True)
-        self._cancel_btn.setEnabled(False)
-        self._progress.setRange(0, 1)
-        self._progress.setValue(0)
+        # Buttons stay as they are: the queue may still be running, and
+        # _on_finished always follows.
         self._status.setText(f"Error: {msg}")
         self._on_log(f"❌ Error: {msg}")
 
