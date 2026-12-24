@@ -29,6 +29,13 @@ def dot_label(color, text):
     return f'<span style="color:{color}">●</span>&nbsp; {text}'
 
 
+def _legend_html(items):
+    """Graph key for a plot's title row: coloured line sample + light label, per series."""
+    parts = [f'<span style="color:{c}">{sample}</span>&nbsp;<span style="color:{theme.TEXT}">{name}</span>'
+             for c, sample, name in items]
+    return "&nbsp;&nbsp;&nbsp;&nbsp;".join(parts)
+
+
 class Tile(QFrame):
     def __init__(self, title):
         super().__init__()
@@ -161,8 +168,12 @@ class MainWindow(QMainWindow):
                 p.setXLink(self.plots[0])
             self.plots.append(p)
         pw, pt, pu, pc = self.plots
-        pw.addLegend(offset=(10, 5))
-        pu.addLegend(offset=(10, 5))
+        # Series keys go in the title row ABOVE the plot area, so they never sit on top of the lines.
+        pw.setTitle(_legend_html([(theme.C_POWER, "━━", "Draw"), (theme.C_LIMIT, "╍╍", "Limit")]), size="9pt")
+        pu.setTitle(_legend_html([(theme.C_UTIL, "━━", "GPU load"), (theme.C_VRAM, "━━", "VRAM")]), size="9pt")
+        # Single-series plots get a key row too, so all four graphs keep the same height.
+        pt.setTitle(_legend_html([(theme.C_TEMP, "━━", "Temperature")]), size="9pt")
+        pc.setTitle(_legend_html([(theme.C_CLOCK, "━━", "Core clock")]), size="9pt")
         self.c_power = pw.plot(pen=pg.mkPen(theme.C_POWER, width=2), name="Draw")
         self.c_limit = pw.plot(pen=pg.mkPen(theme.C_LIMIT, width=1.5, style=Qt.PenStyle.DashLine), name="Limit")
         self.c_temp = pt.plot(pen=pg.mkPen(theme.C_TEMP, width=2))
