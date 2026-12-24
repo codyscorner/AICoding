@@ -5,6 +5,9 @@ SQLite database, finds duplicates by content, and produces a **deduplicated burn
 into disc-sized sets (DVD / DVD-DL / Blu-ray / BD-DL) so an archive can be burned with no
 duplicate files.
 
+**Status (2026-10-20): all five phases built; v1.0.1 EXE deployed.** Still untested: a real disc burn (no burner
+attached) and verifying an actual optical disc. Verified on a real 15.9 GB / 11,441-file library (B:\Pictures).
+
 Feed this file to VS Code / Claude Code as the build spec. Build phase by phase; each phase
 ends with something runnable and an acceptance check.
 
@@ -34,11 +37,14 @@ ends with something runnable and an acceptance check.
 - **SQLite** via stdlib `sqlite3` (needs >= 3.25 for window functions; Python 3.8+ bundles this).
   Assert `sqlite3.sqlite_version_info >= (3, 25)` at startup.
 - Source folder: `P:\AI\VideCoding\Burn_List_Creator\`
-- Deploy EXE to: `P:\Apps\AICoded\Burn_List_Creator\Burn_List_Creator.exe`
-  (overwrite in place; keep the replaced EXE as `Burn_List_Creator_<YYYYMMDD_HHMMSS>.exe.bak`, never overwrite a .bak).
+- Deploy EXE to: `P:\Apps\AICoded\Burn List Creator\BurnListCreator.exe` (folder name with spaces, like the
+  other apps). Overwrite in place; keep the replaced EXE as `BurnListCreator_<YYYYMMDD_HHMMSS>.exe.bak`,
+  never overwrite a .bak. New app = also create a Desktop + Start Menu shortcut on first deploy.
 - **Config and DB live next to the EXE** (portable): `settings.json`, `burnlist.db`. Never `%APPDATA%`.
   In dev (not frozen) use the project folder. Resolve with `sys.frozen` / `sys.executable`.
-- **Navy blue theme** by default: copy the `COLORS` palette from the TodoList v1.1.0 app. Do not use purple.
+- **Dark charcoal theme** for this app (user choice 2026-10-20, instead of the repo's usual navy):
+  `ui/theme.py` `COLORS` (bg `#17181c`, ember-orange accent `#ff6a2b` to match the icon), Fusion style
+  (native Windows paints per-cell selection frames). Do not use purple.
 - Status readouts = solid light text with a coloured `●` dot in front, never tinted text.
 - **Fit 1920x1080**: split long forms into two equal columns; verify with an offscreen `grab()`.
 - Every project keeps `README.md` (with a "Recent Changes" section) and `CHANGELOG.md`.
@@ -132,6 +138,7 @@ CREATE TABLE scan_errors (            -- unreadable files, permission, path too 
 
 CREATE TABLE discs (                  -- one row per burned (or planned) disc
     id INTEGER PRIMARY KEY, label TEXT NOT NULL, media TEXT, created TEXT,
+    kind TEXT NOT NULL DEFAULT 'Archive',     -- disc SET: Videos / Images / Documents / Archive ...
     status TEXT NOT NULL DEFAULT 'planned',   -- planned | staged | burned | verified
     verified_at TEXT, notes TEXT
 );
@@ -141,7 +148,7 @@ CREATE TABLE disc_files (             -- the canonical file chosen for each hash
     hash TEXT NOT NULL,
     file_id INTEGER REFERENCES files(id),
     size INTEGER NOT NULL,
-    disc_path TEXT NOT NULL,          -- path as written on the disc
+    disc_path TEXT NOT NULL,          -- FLAT filename on the disc (no folders), <= 250 chars
     PRIMARY KEY (disc_id, hash)
 );
 CREATE INDEX idx_disc_files_hash ON disc_files(hash);
@@ -150,17 +157,27 @@ CREATE INDEX idx_disc_files_hash ON disc_files(hash);
 **Ranking view** (a view, not a stored flag, so it can never go stale):
 
 ```sql
+CREATE TABLE keep_overrides (         -- user's "make this the kept copy"
+    hash    TEXT PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE
+);
+
 CREATE VIEW file_ranked AS
 SELECT f.*, r.priority AS root_priority, r.path AS root_path,
        ROW_NUMBER() OVER (
            PARTITION BY f.hash
-           ORDER BY r.priority ASC, f.mtime_ns ASC, length(f.relpath) ASC, f.relpath ASC
+           ORDER BY COALESCE(k.file_id = f.id, 0) DESC,      -- override wins
+                    r.priority ASC, f.mtime_ns ASC, length(f.relpath) ASC, f.relpath ASC
        ) AS dup_rank,
        COUNT(*) OVER (PARTITION BY f.hash) AS copies
 FROM files f
 JOIN roots r ON r.id = f.root_id
+LEFT JOIN keep_overrides k ON k.hash = f.hash
 WHERE f.hash IS NOT NULL AND f.missing = 0 AND r.enabled = 1;
 ```
+
+If the overridden file goes missing or its root is disabled, it drops out of the view and ranking
+falls back to the normal order automatically.
 
 `dup_rank = 1` is the file to archive. Filter it in an outer query/CTE (window results can't be
 used in the same-level `WHERE`).
@@ -173,8 +190,21 @@ used in the same-level `WHERE`).
 
 - **Algorithm:** `hashlib.blake2b(digest_size=32)`, 4 MB chunk reads (`readinto` a reusable buffer).
   Store lowercase hex. Put the algorithm name in a `meta` table / settings so it can change later.
-- **Incremental:** for each walked file, if `(size, mtime_ns)` match the DB row, skip hashing and
-  just update `last_seen`. Otherwise (new or changed) re-hash.
+- **Two passes (user design):** *Pass 1 (list)* walks every root and writes one `files` row per full
+  path (`UNIQUE(root_id, relpath)` = a path can never be listed twice); new files get `hash NULL`.
+  *Pass 2 (hash)* then works through the rows with `hash IS NULL`, one file at a time, and fills the
+  hash in. The DB is the work queue, so a cancelled/crashed scan loses nothing: the next scan
+  re-lists cheaply and hashes only what is still NULL. Unhashed rows never reach `file_ranked`.
+- **Incremental:** in pass 1, if `(size, mtime_ns)` match the DB row, keep its hash and just update
+  `last_seen`. If they differ, set `hash = NULL` (the old hash is stale) so pass 2 redoes it.
+- **File-type masks (same convention as FolderSync / File Copy Move Manager):** presets are
+  `name -> comma-separated wildcards` (All Files, Archives, Audio, Code, Data, Documents, Images,
+  Videos, plus "Other" = anything in no preset); a mask is `*.mp4, *.mkv` or bare `mp4, mov`; blank =
+  all files. Presets live in `settings.json` (`presets`) so they can be edited. `scan_include`
+  limits what pass 1 lists/hashes (skip hashing what you'll never burn); the planner filters again
+  with `only`, so one full scan can feed a Videos disc, an Images disc and a Documents disc.
+  Narrowing `scan_include` later marks the no-longer-matching rows missing; widening it brings them
+  back (hashes are kept).
 - **Size pre-filter (optional speed mode, default OFF):** only full-hash files whose size is shared
   with at least one other file. Files with a unique size cannot be duplicates, but they STILL need a
   hash if they are going to be burned/verified — so in this mode hash them lazily at export time.
@@ -185,6 +215,9 @@ used in the same-level `WHERE`).
   `$RECYCLE.BIN`, `System Volume Information`, `*.tmp`. Plus optional min-size and max-size filters.
 - **Missing files:** after a scan of a root, rows not seen this scan get `missing=1` (kept, not deleted,
   so history/disc references survive). Rows come back to `missing=0` if they reappear.
+  **Guard:** only mark missing for a root that was reachable AND fully scanned. If the root path does
+  not exist (unplugged drive) or the scan was cancelled, leave every row alone and report the root
+  as "offline" — otherwise one unplugged drive would flag its whole tree missing.
 - **Errors** (access denied, locked, path too long, read error mid-file) go to `scan_errors`; the scan
   continues. Show an error count with a "view errors" button.
 - **Progress:** files done / total (after an initial fast count pass), bytes done, MB/s, ETA, current
@@ -201,6 +234,17 @@ Sources tab (drag rows or priority spinbox) — e.g. "Master" first so the burn 
 hash that exists in `disc_files` for a `burned`/`verified` disc. This is what makes incremental
 archives possible.
 
+**Disc sets by file type:** `plan --only Videos` (or any presets/masks) builds a separate set; its
+discs get `kind = Videos` and labels `Videos_<date>_NN`. Re-planning replaces only the `planned`
+discs *of the same kind*, so planning Images never discards an unexported Videos plan. The
+already-archived/staged exclusion is by hash across all kinds, so a file never lands on two discs.
+The type filter is applied to the canonical (kept) copy's file name.
+
+**Re-planning:** building a plan first deletes any older `planned` discs of that kind (and their `disc_files`).
+`staged` discs (exported but not yet marked burned) are *reserved*: their hashes are excluded from
+the new plan by default, so exporting twice never puts the same file on two discs. The Discs tab
+lets the user delete a staged disc to release its files.
+
 **Media presets** (`media.py`), usable bytes after a safety margin (default 2%, configurable, plus a
 fixed filesystem overhead allowance per file/dir of ~4 KB):
 
@@ -214,11 +258,30 @@ fixed filesystem overhead allowance per file/dir of ~4 KB):
 
 **Splitting algorithm:** first-fit-decreasing bin packing by file size across discs (cheap, good
 enough). Files bigger than one disc are reported as "too large for media" and listed, not silently
-dropped. Option "Keep folders together" (v2): pack by top-level folder instead of per file.
+dropped. (No "keep folders together" option: discs are flat, so packing is always per file.)
 
-**Disc layout on the disc:** preserve the source structure as `<RootLabel>\<relpath>` so the disc is
-browsable and the manifest can map back. Warn if any resulting name exceeds the target filesystem's
-limits (use UDF for DVD/BD — long names fine; warn on names > 255 chars or illegal characters).
+**Disc layout on the disc: FLAT.** This is an archive, not an organised copy. Every file goes in the
+disc root with **no folders** (so path length can never break the 255-char limit). Source structure
+is NOT preserved on the disc; the manifest is what maps a disc name back to its original path.
+
+Disc filename rules, applied in `planner.py` (`make_disc_name()`), in this order:
+1. Start from the source file's own name (basename only, no folders).
+2. Replace characters illegal on Windows/UDF (`< > : " / \ | ? *` and control chars) with `_`;
+   strip trailing dots/spaces; prefix `_` to reserved names (`CON`, `PRN`, `NUL`, `COM1`...).
+3. **Truncate to 250 characters total, keeping the extension**: shorten the stem, never cut the
+   extension. (If the extension alone is absurdly long, truncate the whole name at 250.)
+4. **Collisions** (compared case-insensitively, across the whole disc) are numbered the way Windows
+   numbers copies: the first file keeps the plain name (`IMG_0001.jpg`), the next becomes
+   `IMG_0001 (2).jpg`, then `IMG_0001 (3).jpg`, and so on. Take the lowest number whose name is
+   unused on that disc. The stem is shortened first, if needed, so ` (N).ext` still fits in <= 250.
+   Assignment order is deterministic (sort by root priority, relpath) so re-exporting the same plan
+   gives the same names. Check collisions *after* truncation, so two long names that truncate to
+   the same 250 chars also get numbered.
+5. The result is stored in `disc_files.disc_path`; the original source path and original (untruncated)
+   name stay in the manifest, so nothing is lost.
+
+Because names are flat and deduped by hash, the same name never needs to appear twice on one disc
+unless two *different* files share a basename — which rule 4 handles deterministically.
 
 ---
 
@@ -226,10 +289,16 @@ limits (use UDF for DVD/BD — long names fine; warn on names > 255 chars or ill
 
 For disc `Archive_2026-10-20_01`:
 - `Archive_..._01\` — **staging folder** with the files copied (default) so the user drags it into
-  the burn tool. Copy with progress, MB/s, ETA, cancel; verify each copied file's size (full re-hash
-  optional).
+  the burn tool. Copy with progress, MB/s, ETA, cancel. **Hash while copying** (one read pass): the
+  copy's BLAKE2b must equal the DB hash. A mismatch means the source changed since the scan —
+  flag it, delete the bad copy, leave the disc `planned` (not staged), and don't silently ship it;
+  a rescan refreshes the row. Re-exporting an interrupted disc resumes: files already in the folder
+  with the right hash are kept. Check free space on the output
+  drive before starting. The planner reserves a few MB per disc for `MANIFEST.csv`.
 - `Archive_..._01_files.txt` — plain list of source paths to burn.
-- `Archive_..._01_manifest.csv` — `hash, size, disc_path, source_path`.
+- `Archive_..._01_manifest.csv` — `hash, size, disc_path, original_name, source_path`
+  (`original_name` = untruncated, unsanitised name, so renamed/truncated files are traceable).
+  Written `utf-8-sig` so Excel shows non-ASCII names correctly.
 - `Archive_..._01_skipped_duplicates.csv` — every duplicate NOT burned and which kept file it
   duplicates (so a restore can reconstruct all names).
 - `Archive_..._01.sha256`-style checksum file (BLAKE2b list) **also written onto the disc root**
@@ -251,7 +320,8 @@ marks a disc `burned` manually after burning (button), which is what makes "skip
    Table of duplicate groups (hash short form, copies, size, paths); expanding a group shows every
    copy with the kept one marked. Right-click: open containing folder, copy path, "make this the
    kept copy" (writes a per-hash override table `keep_overrides(hash, file_id)` used by the ranking).
-4. **Burn Set** — choose media, margin, exclusion options → **Build plan**. Shows disc-by-disc
+4. **Burn Set** — choose **file types** (preset dropdown + mask box, same widgets as FolderSync),
+   media, margin, exclusion options → **Build plan**. Shows disc-by-disc
    breakdown (files, GB used, % full), too-large list, totals, and how many duplicates are skipped.
    **Export selected disc / all discs** button with output folder picker.
 5. **Discs** — history of discs (label, media, status, date, file count). Buttons: mark burned,
@@ -275,7 +345,7 @@ same progress/cancel behaviour.
 ## 10. Build phases (do in order)
 
 **Phase 1 — Core + CLI (no GUI)**
-- `paths.py`, `db.py` (schema, migrations, view), `hasher.py`, `scanner.py`.
+- `paths.py`, `db.py` (schema, migrations, view incl. `keep_overrides`), `hasher.py`, `scanner.py`.
 - Tiny CLI in `main.py --cli`: `add-root`, `scan`, `dupes`, `plan`.
 - Tests: temp dir with known duplicate files -> correct hashes, correct `dup_rank`, rescan skips
   unchanged files, changed file re-hashes, deleted file flagged `missing`, unreadable file lands in
@@ -287,7 +357,10 @@ same progress/cancel behaviour.
 - `media.py`, `planner.py` (ranking query, exclusions, already-burned filter, first-fit-decreasing),
   `exporter.py` (staging copy, lists, manifest, skipped-duplicates CSV, disc rows).
 - Tests: bin packing never exceeds capacity; every unique hash appears exactly once across discs;
-  oversize file reported; manifest round-trips.
+  oversize file reported; manifest round-trips. `make_disc_name()`: 300-char name -> exactly <=250
+  with extension intact; three different files named `IMG_0001.jpg` -> `IMG_0001.jpg`, `IMG_0001 (2).jpg`, `IMG_0001 (3).jpg`; a 250-char name that collides -> stem shortened so `(2)` still fits in 250; two long names
+  that truncate identically -> distinct names; illegal chars / reserved names / trailing dots fixed;
+  case-only collisions (`A.JPG` vs `a.jpg`) separated; all names on a disc unique case-insensitively.
 - *Accept:* CLI `plan` + `export` on a test tree produces correct per-disc folders and manifests.
 
 **Phase 3 — GUI shell**
@@ -315,6 +388,8 @@ same progress/cancel behaviour.
 - BLAKE2b-256 over SHA-256 (faster, in stdlib).
 - App never burns and never modifies sources; it stages + lists.
 - Config and DB are portable, next to the EXE.
+- **Discs are flat** (no folders). Names over 250 chars are truncated keeping the extension; name
+  collisions are numbered Windows-style (`name (2).ext`). The manifest maps disc names back to source paths.
 
 ## 12. Open questions for the user (defaults chosen if unanswered)
 
