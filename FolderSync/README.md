@@ -30,6 +30,11 @@ One-way folder sync utility. Compares Source and Destination by filename + files
 
 ## Changelog
 
+### v1.1.2 — 2026-11-22
+
+#### Changed
+- Log pane `Copied:` lines show full source → destination paths
+
 ### v1.1.0 — 2026-07-08
 
 #### Added

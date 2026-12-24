@@ -1,6 +1,13 @@
 # Changelog — ComfyUI Workflow Chain Automator
 
-### Unreleased
+### v3.12.4
+- **Fix: pods can be moved anywhere in the pod order.** Settings → RunPod's pod list was locked into card groups: ▲ on a pod could not take it past a pod with a different card (e.g. the only RTX 6000 Ada stuck at the bottom under the A100s), and a stopped pod could never go above a running one with the same card. The button silently did nothing. Now ▲▼ move any pod to any row, and the chain tries the pods in exactly that order
+- **GPU priority now sorts instead of locking.** Moving a card in the GPU priority list re-sorts the pod list by card (hand order kept within each card); after that every pod can still be moved freely. GPU priority also decides where a pod the saved order has never seen (new or rebuilt) goes: right after the last pod with the same card
+- A pod that is already running is still reused before any pod is started; it is just no longer pulled to the top of the list. Ported from Video Creator v2.25.1
+
+### v3.12.3
+- **The alert sound plays inside the app and any key stops it.** `alerts.py` is now the Video Creator's Qt Multimedia player: .mp3/.wav/.ogg/.flac/.m4a play in-process instead of via winsound (which could not be stopped) or the default media player (an .mp3 opened an outside player the app could never reach). While it plays, any key press or mouse click in the app silences it; the key or click still does its normal job
+- **LoRA sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before it answers, and its proxy gives up after ~100 s (HTTP 524), throwing the half-joined file away. For a big file (measured: 21 GB, in 8 MB or 90 MB parts) that happens every time, so the old 6 retries re-sent the whole file for nothing. Now a 524/504 on the final step gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (download it on the pod). Other upload errors keep the normal retries. Ported from AI Image Studio v3.3.4
 - **Icon-only buttons now have a short text label.** Buttons that showed only a symbol (↻, …, 🎲, 🗑 and so on) now read e.g. "↻ Refresh" or "Browse" in regular-weight, regular-size text; their fixed widths were dropped so they size to their label. Covers: ↻ Refresh, 🎲 Random, ⚙ Settings, Browse, and the video player's ⏸ Pause / ▶ Play, ■ Stop, ⛶ Full screen, ⏮ Prev, ⏭ Next.
 
 ### v3.12.2

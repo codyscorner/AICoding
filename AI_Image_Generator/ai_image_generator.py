@@ -1,4 +1,4 @@
-"""AI Image Studio v3.3.3"""
+"""AI Image Studio v3.3.4"""
 
 import json
 import shutil
@@ -30,7 +30,7 @@ from ui.styles import (
     COLORS, POD_QSS,
 )
 
-VERSION = "3.3.3"
+VERSION = "3.3.4"
 
 # Next to the EXE, not Path(__file__): in a one-file build that is the temp
 # extraction folder, so settings, history and workflows vanished on exit.

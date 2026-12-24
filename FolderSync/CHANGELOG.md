@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Hash cache for "Verify content (hash)".** `hash_cache.py` keeps file hashes in `FolderSync_hashes.db` (SQLite, next to the EXE). A hash is reused while the file's size and modified time (ns) are unchanged, so a re-compare only hashes files that changed. The log reports how many hashes were reused vs computed. The cache is optional (if it can't open, the compare still runs) and disposable (delete the .db and it is rebuilt).
+
+### Changed
+- Source / destination paths are shown and saved Windows-style (backslashes). Qt's folder picker returns forward slashes; they are normalised in the fields, the config, and saved profiles.
+- Cancelling a compare now still closes the hash cache cleanly before stopping.
+
+## [1.1.2] — 2026-11-22
+
+### Changed
+- Log pane: each `Copied:` line now shows the full source path and the full destination path (`source  →  destination`) instead of just the relative path.
+- Includes the icon wiring and `app_icon.ico` from the v1.1.1 icon branch (feat/unique-icons-foldersync-iconmaker) so this build keeps its icon.
+
 ## [1.1.1] — 2026-10-08
 
 ### Fixed

@@ -1,6 +1,6 @@
 # AI Image Studio
 
-**Version:** 3.3.3 | **Status:** Active | **Language:** Python
+**Version:** 3.3.4 | **Status:** Active | **Language:** Python
 
 A four-tab PyQt6 desktop application for AI image generation via ComfyUI (local or a RunPod pod the app starts and stops itself). Built mainly for multi-reference images: Scene Composer feeds up to four reference images to Flux.2 Dev for character-consistent scenes.
 
@@ -17,10 +17,10 @@ One connection for the whole app (header badge + **⚙ Settings > Server**): Loc
 
 RunPod pod control is copied from the ComfyUI Video Creator (same modules as the Style Randomizer and Chain Automator — no shared code, so pod fixes are ported by copying):
 
-- **Start Pod / Stop Pod** in the header, with the spend readout. Start works down Settings > RunPod's GPU priority + pod order, keeps trying every N minutes when all pods are busy, and plays the alert sound when one is up.
+- **Start Pod / Stop Pod** in the header, with the spend readout. Start works down Settings > RunPod's GPU priority + pod order, keeps trying every N minutes when all pods are busy, and plays the alert sound when one is up. The alert (and the run-finished sound) plays inside the app; any key press or click in the app stops it.
 - **Launch chooser**: pods already running when the app opens can be used, stopped, or left alone.
 - **Spend limit** per pod run (no new runs past it; the pod stops when the current run ends), **idle stop** N minutes after the last run, **quit prompt** to stop or leave the pod.
-- **Model check & sync** (Settings > Models, RunPod volume via S3): before a pod run, every model the workflow names is looked for on the pod volume and locally; missing ones are uploaded first. Pod-only models (e.g. the Flux.2 text encoder) are only downloaded to this PC if you say so.
+- **Model check & sync** (Settings > Models, RunPod volume via S3): before a pod run, every model the workflow names is looked for on the pod volume and locally; missing ones are uploaded first. Files too big for RunPod's S3 upload (roughly 6-7 GB and up: the pod times out joining the parts, HTTP 524) are tried once and then reported with how to put them on the pod directly, instead of being re-sent. Pod-only models (e.g. the Flux.2 text encoder) are only downloaded to this PC if you say so.
 - The RunPod API key lives in `api_keys.json` next to the EXE (`runpod_api_key`), never in settings.
 
 ## Features
@@ -53,7 +53,7 @@ AI_Image_Generator/
 ├── config.py                   — settings.json next to the EXE (app_dir), defaults, per-tab → one connection migration
 ├── runpod_api.py               — RunPod REST/GraphQL client (copied from Video Creator)
 ├── model_sync.py               — model check & S3 sync with the pod volume (copied)
-├── alerts.py                   — alert sound (copied)
+├── alerts.py                   — alert sound, played in-app; any key/click stops it (copied from Video Creator)
 ├── ui/
 │   ├── pod_control.py          — header Start/Stop Pod widget + launch chooser (copied)
 │   ├── pod_worker.py           — pod start/stop/list threads (copied)
@@ -90,6 +90,10 @@ P:\AI\VideCoding\.venv\Scripts\python.exe -m PyInstaller --noconfirm "AI Image S
 Deploy: copy `dist\AI Image Studio.exe` and `Comfy_Workflows\` to `P:\Apps\AICoded\AI Image Studio\`. Never overwrite the `settings.json`, `api_keys.json` or `generation_history.json` already there. EXE is ~130 MB.
 
 ## Changelog
+
+### v3.3.4 — 2026-12-04
+- **The finish / alert sound plays inside the app and any key stops it.** `alerts.py` is now the Video Creator's Qt Multimedia player: .mp3/.wav/.ogg/.flac/.m4a play in-process instead of opening the default media player (which the app could never stop), and while one is playing, any key press or mouse click in the app silences it (the key still does its normal job)
+- **Model sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before answering, and its proxy gives up after ~100 s (HTTP 524) - for a 21 GB model that happens every time, whatever the part size (8 MB and 90 MB both failed; >100 MB parts are refused). The app used to re-send the whole file 6 times; now it waits 60 s in case the file lands late, then stops and says to download the file on the pod instead
 
 ### v3.3.3 — 2026-12-04
 - **MiniMax H3 Image**: `t2i_minimax_h3_image.json` and `edit_minimax_h3_image[_2ref|_3ref|_4ref].json` (int8 pruned DiT, nvfp4 Qwen3-VL encoder, 6 steps). `MiniMaxH3ImageConditioning` is a size node (32-px grid), so the presets reach it and reference pictures go up unresized; its `images.image_N` inputs are optional, so empty slots are pruned cleanly
