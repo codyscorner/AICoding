@@ -27,6 +27,11 @@ from filetypes import PRESETS
 TYPE_PRESETS = ["Images", "Videos", "Audio", "Documents", "Data", "Archives", "Code"]
 
 
+def _win_path(p: str) -> str:
+    """Return a Windows-style path with backslashes ("" stays ""). Qt dialogs return "/"."""
+    return os.path.normpath(p) if p else ''
+
+
 def _cleanup_all_children():
     try:
         import psutil
@@ -311,13 +316,18 @@ class MainWindow(QMainWindow):
         # Buttons
         btn_row = QHBoxLayout()
         self.dedupe_btn = QPushButton("Find Duplicates")
-        self.dedupe_btn.clicked.connect(self._start_dedupe)
+        self.dedupe_btn.clicked.connect(lambda: self._start_dedupe())
+        self.clean_dupes_btn = QPushButton("Clean Dupes Folder")
+        self.clean_dupes_btn.setToolTip("Keep only ONE copy of each file in the Dupes folder and permanently "
+                                        "delete the rest (ignores the size limit and file type settings)")
+        self.clean_dupes_btn.clicked.connect(self._clean_dupes)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("cancel_btn")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel_dedupe)
         btn_row.addWidget(self.dedupe_btn)
         btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.clean_dupes_btn)
         btn_row.addStretch()
         layout.addLayout(btn_row)
 
@@ -364,6 +374,7 @@ class MainWindow(QMainWindow):
         """Back to idle: buttons re-enabled, cache count refreshed"""
         self._is_processing = False
         self.dedupe_btn.setEnabled(True)
+        self.clean_dupes_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.clear_cache_btn.setEnabled(True)
         self._refresh_cache_label()
@@ -393,21 +404,21 @@ class MainWindow(QMainWindow):
         start = existing if existing and os.path.isdir(existing) else str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "Select Source Folder", start)
         if folder:
-            self.source_edit.setText(folder)
+            self.source_edit.setText(_win_path(folder))
 
     def _browse_target(self):
         existing = self.target_edit.text().strip()
         start = existing if existing and os.path.isdir(existing) else str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "Select Target Folder", start)
         if folder:
-            self.target_edit.setText(folder)
+            self.target_edit.setText(_win_path(folder))
 
     def _load_config(self):
         if self.config.source_folder:
-            self.source_edit.setText(self.config.source_folder)
+            self.source_edit.setText(_win_path(self.config.source_folder))
         self.recursive_check.setChecked(self.config.recursive)
         self.workers_spin.setValue(self.config.get('io_workers', self.workers_spin.value()))
-        self.target_edit.setText(self.config.get('target_folder', ''))
+        self.target_edit.setText(_win_path(self.config.get('target_folder', '')))
         self.algorithm_combo.setCurrentText(self.config.get('algorithm', 'MD5'))
         self.keep_rule_combo.setCurrentText(self.config.get('keep_rule', KEEP_RULES[0]))
         self.csv_report_check.setChecked(self.config.get('csv_report', False))
@@ -440,8 +451,29 @@ class MainWindow(QMainWindow):
         self.config.set('compare_mode', self.compare_radio.isChecked())
         self.config.save()
 
-    def _start_dedupe(self):
-        source = self.source_edit.text().strip()
+    def _clean_dupes(self):
+        """One click: keep a single copy of each file already in the Dupes folder, delete the rest"""
+        base = _win_path((self.target_edit if self.compare_radio.isChecked() else self.source_edit).text().strip())
+        dupes = os.path.join(base, "Dupes") if base else ""
+        if not dupes or not os.path.isdir(dupes):
+            QMessageBox.information(self, "Clean Dupes Folder",
+                                    "There is no Dupes folder in the selected folder yet.\n\n"
+                                    "Pick the source folder (or the target folder in compare mode) first.")
+            return
+        reply = QMessageBox.warning(
+            self, "Clean Dupes Folder",
+            f"This scans every file in:\n{dupes}\n\nand PERMANENTLY DELETES all but one copy of each "
+            "identical file. The size limit and file type settings are ignored. You can review the list "
+            "before anything is deleted.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            self._start_dedupe(clean_folder=dupes)
+
+    def _start_dedupe(self, clean_folder: str = ""):
+        # Typed/pasted paths may use "/" — normalise to Windows "\" and show it
+        source = _win_path(clean_folder or self.source_edit.text().strip())
+        if not clean_folder:
+            self.source_edit.setText(source)
         if not source:
             QMessageBox.critical(self, "Validation Error", "Please select a source folder")
             return
@@ -449,8 +481,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Validation Error", "Source folder does not exist")
             return
 
-        compare_mode = self.compare_radio.isChecked()
-        target = self.target_edit.text().strip()
+        compare_mode = self.compare_radio.isChecked() and not clean_folder
+        target = _win_path(self.target_edit.text().strip())
+        if not clean_folder:
+            self.target_edit.setText(target)
 
         if compare_mode:
             if not target:
@@ -463,9 +497,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Validation Error", "Reference and target folders must be different")
                 return
 
-        permanent_delete = self.permanent_delete_check.isChecked()
+        permanent_delete = True if clean_folder else self.permanent_delete_check.isChecked()
 
-        if permanent_delete:
+        if permanent_delete and not clean_folder:
             reply = QMessageBox.warning(
                 self, "Permanent Delete",
                 "Duplicates will be permanently deleted and cannot be recovered.\n\nAre you sure?",
@@ -475,10 +509,12 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        self._save_config()
+        if not clean_folder:
+            self._save_config()
         self._is_processing = True
         self._cancel_requested = False
         self.dedupe_btn.setEnabled(False)
+        self.clean_dupes_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
         self.status_list.clear()
@@ -487,7 +523,7 @@ class MainWindow(QMainWindow):
         self._pending_target_folder = target
         self._pending_permanent_delete = permanent_delete
         self._pending_compare_mode = compare_mode
-        self._pending_clear_read_only = permanent_delete and self.clear_read_only_check.isChecked()
+        self._pending_clear_read_only = permanent_delete and (bool(clean_folder) or self.clear_read_only_check.isChecked())
 
         self.clear_cache_btn.setEnabled(False)
         self._deduplicator = FileDeduplicator(
@@ -502,11 +538,12 @@ class MainWindow(QMainWindow):
 
         thread = threading.Thread(
             target=self._scan_worker,
-            args=(source, target, self.recursive_check.isChecked(),
+            args=(source, target, True if clean_folder else self.recursive_check.isChecked(),
                   ALGORITHMS[self.algorithm_combo.currentText()],
                   self.keep_rule_combo.currentText(), compare_mode,
-                  self.max_size_spin.value() * 1024 * 1024 if self.max_size_check.isChecked() else 0,
-                  self._file_type_selection(),
+                  0 if clean_folder else (self.max_size_spin.value() * 1024 * 1024
+                                          if self.max_size_check.isChecked() else 0),
+                  () if clean_folder else self._file_type_selection(),
                   {"source": source, "target": target, "permanent_delete": permanent_delete,
                    "clear_read_only": self._pending_clear_read_only}),
             daemon=True

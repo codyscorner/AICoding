@@ -26,7 +26,7 @@ A desktop application that finds and removes duplicate files based on content ha
 ### Output — Move Mode (default)
 
 - First occurrence of each unique file stays in place (primary)
-- All duplicates are moved to `Source Folder/Dupes/`
+- Duplicates are moved to `Source Folder/Dupes/` - **only one copy of each unique content is kept there**; any further copies (including ones matching a file already in Dupes from an earlier run) are deleted
 - Review the Dupes folder and delete when satisfied
 
 ### Output — Permanent Delete Mode
@@ -34,6 +34,10 @@ A desktop application that finds and removes duplicate files based on content ha
 - First occurrence of each unique file stays in place (primary)
 - All duplicates are permanently deleted — **cannot be undone**
 - A confirmation dialog is shown before processing begins
+
+### Clean Dupes Folder
+
+- Press **Clean Dupes Folder** to dedupe the `Dupes` folder itself: one copy of each identical file stays, the rest are permanently deleted (you confirm, then review the list)
 
 ## Building Executable
 
@@ -43,6 +47,12 @@ pyinstaller FileHashDedupe.spec --clean --noconfirm
 ```
 
 ## Version History
+
+### v1.5.2
+- **Dupes keeps one copy per hash**: in Move mode only the first duplicate of each content is moved into `Dupes`; extra copies are deleted instead of piling up. The kept original is untouched, so nothing is lost. Applies to Compare mode too
+- **No re-reading of Dupes**: a file moved into `Dupes` keeps its cached hash (the database row is re-pointed to the new path instead of being forgotten), so later runs check "does Dupes already have this?" with a database lookup and read no files. Dupes files the cache has never seen (made by older versions) are hashed once - only same-size ones - and cached. The recursive-scan cache prune leaves the `Dupes` rows alone
+- **Clean Dupes Folder button**: one click to fix an existing `Dupes` folder - scans every file in it (size limit and file types ignored), shows the review list, then permanently deletes all but one copy of each identical file (read-only flag cleared). Uses the source folder's `Dupes` (the target folder's in compare mode)
+- Tests updated + 3 new (36 total)
 
 ### v1.5.1
 - **Read-only files**: Windows refuses to delete a file with the read-only attribute ("Access is denied", WinError 5) even when nothing has it open - common on copies from CDs / old backup disks. New option "Clear read-only flag" (next to Permanently delete) removes the flag just before each duplicate is deleted; no admin rights needed for files you own. The scan checks the duplicate groups and the review screen says how many of the files to delete are read-only. Moving to Dupes was never affected (a same-drive move is a rename)
