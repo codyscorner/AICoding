@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 420" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d09a9a"/>
+    </marker>
+    <style>
+      .box { fill: #2e1010; stroke: #4a1a1a; stroke-width: 1.2; rx: 8; }
+      .q { fill: #2a1a08; stroke: #ffb74d; }
+      .bad { fill: #2a0c0c; stroke: #ff6b6b; }
+      .ok { fill: #0f2a1e; stroke: #5fcf9a; }
+      .t { fill: #f4e6e6; font-weight: 600; }
+      .s { fill: #d09a9a; font-size: 11px; }
+      .ln { stroke: #d09a9a; stroke-width: 1.3; fill: none; marker-end: url(#arr); }
+      .lbl { fill: #ffb74d; font-size: 10.5px; }
+    </style>
+  </defs>
+  <rect width="1100" height="420" fill="#140505"/>
+
+  <rect x="20" y="30" width="190" height="64" class="box"/>
+  <text x="115" y="53" text-anchor="middle" class="t">App launch</text>
+  <text x="115" y="70" text-anchor="middle" class="s">PodControl.check_on_launch</text>
+  <text x="115" y="84" text-anchor="middle" class="s">runpod_auto_prompt</text>
+
+  <rect x="240" y="30" width="200" height="64" class="box q"/>
+  <text x="340" y="53" text-anchor="middle" class="t">any pod already RUNNING?</text>
+  <text x="340" y="70" text-anchor="middle" class="s">RunningPodDialog: use · start another</text>
+  <text x="340" y="84" text-anchor="middle" class="s">stop · skip  (session file = crash cleanup)</text>
+
+  <rect x="470" y="30" width="200" height="64" class="box"/>
+  <text x="570" y="53" text-anchor="middle" class="t">start_chain → PodStartWorker</text>
+  <text x="570" y="70" text-anchor="middle" class="s">resolve_order: runpod_gpu_order first,</text>
+  <text x="570" y="84" text-anchor="middle" class="s">then runpod_pod_order within a GPU</text>
+
+  <rect x="700" y="30" width="190" height="64" class="box"/>
+  <text x="795" y="53" text-anchor="middle" class="t">for each candidate pod</text>
+  <text x="795" y="70" text-anchor="middle" class="s">POST start → wait_running</text>
+  <text x="795" y="84" text-anchor="middle" class="s">→ wait_comfy (proxy answers)</text>
+
+  <rect x="920" y="30" width="160" height="64" class="box bad"/>
+  <text x="1000" y="53" text-anchor="middle" class="t">zero-GPU check</text>
+  <text x="1000" y="70" text-anchor="middle" class="s">RUNNING but no card attached</text>
+  <text x="1000" y="84" text-anchor="middle" class="s">→ stop it, next candidate</text>
+
+  <rect x="700" y="130" width="190" height="64" class="box ok"/>
+  <text x="795" y="153" text-anchor="middle" class="t">_adopt(pod_id, url)</text>
+  <text x="795" y="170" text-anchor="middle" class="s">mode=runpod, runpod_url=proxy</text>
+  <text x="795" y="184" text-anchor="middle" class="s">owned=True → runpod_session.json</text>
+
+  <rect x="470" y="130" width="200" height="64" class="box q"/>
+  <text x="570" y="153" text-anchor="middle" class="t">every pod busy → exhausted</text>
+  <text x="570" y="170" text-anchor="middle" class="s">offer Local, or "keep trying":</text>
+  <text x="570" y="184" text-anchor="middle" class="s">quiet sweep every N min for a window</text>
+
+  <rect x="240" y="130" width="200" height="64" class="box"/>
+  <text x="340" y="153" text-anchor="middle" class="t">pod found during retry</text>
+  <text x="340" y="170" text-anchor="middle" class="s">alert sound + raise window</text>
+  <text x="340" y="184" text-anchor="middle" class="s">(billing starts now)</text>
+
+  <!-- while connected -->
+  <rect x="20" y="240" width="330" height="80" class="box"/>
+  <text x="185" y="263" text-anchor="middle" class="t">While connected: _poll every 60 s</text>
+  <text x="185" y="281" text-anchor="middle" class="s">header: uptime | $spent / $limit | time left</text>
+  <text x="185" y="296" text-anchor="middle" class="s">spend_summary from hourly_cost × uptime; GraphQL balance</text>
+  <text x="185" y="311" text-anchor="middle" class="s">warn at runpod_spend_warn_fraction (0.8)</text>
+
+  <rect x="380" y="240" width="330" height="80" class="box q"/>
+  <text x="545" y="263" text-anchor="middle" class="t">Spend limit hit (soft)</text>
+  <text x="545" y="281" text-anchor="middle" class="s">over_limit() → MainWindow._start refuses new runs</text>
+  <text x="545" y="296" text-anchor="middle" class="s">current run finishes → run_finished() stops the pod</text>
+  <text x="545" y="311" text-anchor="middle" class="s">only if owned (started by this app)</text>
+
+  <rect x="740" y="240" width="340" height="80" class="box"/>
+  <text x="910" y="263" text-anchor="middle" class="t">Idle stop + quit</text>
+  <text x="910" y="281" text-anchor="middle" class="s">queue done → start_idle_timer (runpod_idle_stop_min)</text>
+  <text x="910" y="296" text-anchor="middle" class="s">a new run cancels it</text>
+  <text x="910" y="311" text-anchor="middle" class="s">closeEvent: ask to stop the connected pod (any pod in use)</text>
+
+  <rect x="20" y="345" width="1060" height="52" class="box"/>
+  <text x="550" y="366" text-anchor="middle" class="t">Auth split: the pod's ComfyUI proxy URL needs NO key. The RunPod API key (api_keys.json → runpod_api_key, or RUNPOD_API_KEY) is used only by runpod_api.py.</text>
+  <text x="550" y="385" text-anchor="middle" class="s">Nothing here ever creates or terminates a pod — only existing pods are resumed and stopped. Every chain line is appended to runpod_pod.log (2000 lines kept).</text>
+
+  <path d="M210 62 L240 62" class="ln"/>
+  <path d="M440 62 L470 62" class="ln"/>
+  <path d="M670 62 L700 62" class="ln"/>
+  <path d="M890 62 L920 62" class="ln"/>
+  <path d="M1000 94 L1000 115 L795 115 L795 130" class="ln"/>
+  <text x="860" y="111" class="lbl">GPU present, ComfyUI up</text>
+  <path d="M795 94 L795 130" class="ln" style="display:none"/>
+  <path d="M700 162 L670 162" class="ln"/>
+  <text x="620" y="124" class="lbl">no candidate worked</text>
+  <path d="M470 162 L440 162" class="ln"/>
+  <path d="M340 130 L340 110 L570 110 L570 94" class="ln"/>
+  <path d="M795 194 L795 220 L185 220 L185 240" class="ln"/>
+</svg>
