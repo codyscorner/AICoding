@@ -7,6 +7,8 @@ from pathlib import Path
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from runpod_api import comfy_get, comfy_post
+
 
 def _find_node_by_class(workflow: dict, class_type: str):
     for k, v in workflow.items():
@@ -142,7 +144,7 @@ class ImageGenWorker(QThread):
 
     def _upload_image(self, image_path: Path) -> str:
         with open(image_path, "rb") as f:
-            resp = requests.post(
+            resp = comfy_post(
                 f"{self._url}/upload/image",
                 files={"image": (image_path.name, f, "image/png")},
                 data={"type": "input", "overwrite": "true"},
@@ -156,7 +158,7 @@ class ImageGenWorker(QThread):
     # ------------------------------------------------------------------ #
 
     def _queue_prompt(self, workflow: dict) -> str:
-        resp = requests.post(
+        resp = comfy_post(
             f"{self._url}/prompt",
             json={"prompt": workflow, "client_id": self._client_id},
             timeout=30,
@@ -172,7 +174,7 @@ class ImageGenWorker(QThread):
             time.sleep(3)
             elapsed += 3
             try:
-                q_resp = requests.get(queue_url, timeout=10)
+                q_resp = comfy_get(queue_url, timeout=10)
                 q_resp.raise_for_status()
                 q_data = q_resp.json()
                 running_ids = [item[1] for item in q_data.get("queue_running", [])]
@@ -187,7 +189,7 @@ class ImageGenWorker(QThread):
                         self._log(f"Queued, waiting... ({elapsed // 60}m)")
                     continue
 
-                h_resp = requests.get(history_url, timeout=10)
+                h_resp = comfy_get(history_url, timeout=10)
                 h_resp.raise_for_status()
                 h_data = h_resp.json()
                 if prompt_id in h_data:
@@ -200,7 +202,7 @@ class ImageGenWorker(QThread):
                 self._log(f"Waiting... ({elapsed // 60}m)")
 
     def _get_output_image(self, prompt_id: str) -> Path:
-        h_resp = requests.get(f"{self._url}/history/{prompt_id}", timeout=15)
+        h_resp = comfy_get(f"{self._url}/history/{prompt_id}", timeout=15)
         h_resp.raise_for_status()
         history = h_resp.json().get(prompt_id, {})
 
@@ -220,7 +222,7 @@ class ImageGenWorker(QThread):
             "type": img_info.get("type", "output"),
         }
         self._log(f"Downloading: {img_info['filename']}")
-        dl_resp = requests.get(f"{self._url}/view", params=params, timeout=120)
+        dl_resp = comfy_get(f"{self._url}/view", params=params, timeout=120)
         dl_resp.raise_for_status()
 
         out_dir = Path(self._config.get("input_dir", str(self._temp_dir)))

@@ -1,5 +1,10 @@
 # Changelog — ComfyUI Workflow Chain Automator
 
+### v3.12.5
+- **Works with pods whose ComfyUI asks for a password** (RunPod's newer ComfyUI images; before, "401 Client Error: Unauthorized"). The app looks the pod's `COMFYUI_PASSWORD` up on RunPod with the API key it already has. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5**, for slow days of RunPod's storage
+- Tests: `test_pod_password.py`. Ported from Video Creator Multi v0.3.1 and v0.3.2
+
 ### v3.12.4
 - **Fix: pods can be moved anywhere in the pod order.** Settings → RunPod's pod list was locked into card groups: ▲ on a pod could not take it past a pod with a different card (e.g. the only RTX 6000 Ada stuck at the bottom under the A100s), and a stopped pod could never go above a running one with the same card. The button silently did nothing. Now ▲▼ move any pod to any row, and the chain tries the pods in exactly that order
 - **GPU priority now sorts instead of locking.** Moving a card in the GPU priority list re-sorts the pod list by card (hand order kept within each card); after that every pod can still be moved freely. GPU priority also decides where a pod the saved order has never seen (new or rebuilt) goes: right after the last pod with the same card

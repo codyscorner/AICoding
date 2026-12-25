@@ -1,5 +1,10 @@
 # Changelog — ComfyUI Video Creator
 
+### v2.27.1
+- **Works with pods whose ComfyUI asks for a password** (RunPod's newer ComfyUI images; before, "401 Client Error: Unauthorized"). The app looks the pod's `COMFYUI_PASSWORD` up on RunPod with the API key it already has. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5**, for slow days of RunPod's storage
+- Tests: `test_pod_password.py`. Ported from Video Creator Multi v0.3.1 and v0.3.2
+
 ### v2.27.0
 - **Create with no server running no longer fails with a 404.** Create now checks that ComfyUI answers before anything is uploaded. If it doesn't, the runs stay in the queue (View Queue, reorder, remove and Clear Queue all work on them) and start by themselves, in order, once there is a server
 - **RunPod mode: the pod launcher starts by itself**, as it does when the app opens. Pods already running are offered first, otherwise your pods are tried in order (no extra "start a pod?" question). **Keep Trying** holds the queue until a pod frees up, and more runs can be added meanwhile. If you close the launcher or the retry window runs out, the runs stay held and **Start Pod** picks them up. **Switch to Local** moves them to local ComfyUI
