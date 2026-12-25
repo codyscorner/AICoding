@@ -13,7 +13,8 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
       The user then started one from the app (the other seven were taken). Not tried on real pods yet: stopping from the app, a limit
       being reached, and the automatic look for missing pods
 - [x] **Step 4 — a queue that survives a restart (SQLite)** (v0.3.0)
-- [ ] Own icon (it still has Video Creator's), first EXE build
+- [x] First EXE build (v0.3.0, 2026-12-24)
+- [ ] Own icon (it still has Video Creator's)
 
 ## Step 3 — several pods, one queue
 

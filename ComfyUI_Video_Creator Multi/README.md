@@ -76,7 +76,7 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 
 **From source:** `run.bat` (or `python main.py`)
 
-**EXE:** not built yet; it will go to `P:\Apps\AICoded\ComfyUI Video Creator Multi\ComfyUI_Video_Creator_Multi.exe`
+**EXE:** `P:\Apps\AICoded\ComfyUI Video Creator Multi\ComfyUI_Video_Creator_Multi.exe`
 
 1. ⚙ Settings (tabbed: **Server / Folders / RunPod / Prompts**) → on *Server* choose Local/RunPod and the URL and press *Test connection*; on *Folders* set Images, Workflows and Output.
    - On *RunPod*, the pod list fills itself in when the tab opens. The pod list is the order the chain uses, top to bottom: ▲▼ move any pod anywhere, whatever card it has. Moving a card in *GPU priority* sorts the pod list by card (you can still move pods freely afterwards), and a new or rebuilt pod joins the pods with the same card.
