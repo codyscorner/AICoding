@@ -68,7 +68,9 @@ RUNTIME_GRACE = 60
 
 # ComfyUI itself then has to scan models and import custom nodes, which is the
 # slow part and varies a lot with how many nodes a pod has.
-COMFY_TIMEOUT = 300
+# On a slow day of RunPod's storage 5 minutes weren't enough (2026-12-25), and the
+# pod was given back just before it was ready.
+COMFY_TIMEOUT = 600
 COMFY_INTERVAL = 5
 
 # Be polite to the ~60 req/min budget when walking several candidates.
@@ -412,8 +414,9 @@ def comfy_request(method: str, url: str, **kw) -> requests.Response:
     if not password:
         return r
     r.close()
-    for _name, f, *_ in (kw.get("files") or {}).values():
-        f.seek(0)                       # the refused request has read it to the end
+    for part in (kw.get("files") or {}).values():
+        if hasattr(part[1], "seek"):
+            part[1].seek(0)             # the refused request has read it to the end
     return requests.request(method, url, headers=_password_header(password), **kw)
 
 

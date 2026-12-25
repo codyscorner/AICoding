@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 from config import CONFIG_NAME, ConfigManager, app_dir
 from ui.main_window import MainWindow
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 ERROR_LOG = "video_creator_errors.log"
 
 # Own taskbar identity when run from source (python.exe would lend it Python's

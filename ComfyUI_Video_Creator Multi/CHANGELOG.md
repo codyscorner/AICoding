@@ -1,5 +1,8 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.3.2
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5.** On a slow day of RunPod's storage an H100 was stopped again as "never answered" while ComfyUI was still loading
+
 ### v0.3.1
 - **Fix: "401 Client Error: Unauthorized" on a new pod.** RunPod's newer ComfyUI images (seen on 4.2.1) protect ComfyUI with the pod's `COMFYUI_PASSWORD`. When a pod asks for it, the app now looks it up on RunPod with the API key it already has, and sends it along. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
 - **Fix: such a pod would have been stopped again after 5 minutes** when the app started it, as "ComfyUI never answered"
