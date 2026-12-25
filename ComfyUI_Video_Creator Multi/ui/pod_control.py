@@ -58,12 +58,15 @@ class PodControl(QWidget):
     cancel_run = pyqtSignal(str)         # pod id: cancel what it is rendering
     release_run = pyqtSignal(str)        # pod id: it is being stopped, give its run back to the queue
 
-    def __init__(self, config, work_coming: Callable[[], bool], parent=None):
+    def __init__(self, config, work_coming: Callable[[], bool], parent=None,
+                 waiting: Callable[[], int] = lambda: 0):
         """work_coming: is a model check or copy going on, so that idle pods
-        are about to be used?"""
+        are about to be used? waiting: how many videos are in the queue that
+        no pod has taken?"""
         super().__init__(parent)
         self._config = config
         self._work_coming = work_coming
+        self._waiting = waiting
         self._slots: dict[str, PodSlot] = {}
         self._ours: dict[str, bool] = {}     # pods this app started -> left running on purpose
         self._retired = 0.0                  # spent this session by pods that are gone
@@ -78,6 +81,12 @@ class PodControl(QWidget):
         self._poll_again = False
         self._balance: dict = {}             # last account_balance() result
         self._asking = False                 # a dialog about which pods to use is open
+        self._look = True                    # look for missing pods by itself? Off after Stop and the like
+        self._looking_for = 0                # how many it is looking for between tries
+        self._last_try = 0.0                 # when pods were last asked
+        self._last_answer = ""               # what came of that, for the status line
+        self._quiet = False                  # the start going on is such a try, not something the user asked for
+        self._quiet_log: list[str] = []
         self._retry_deadline = 0.0           # epoch seconds; 0 = not retrying
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
@@ -97,6 +106,8 @@ class PodControl(QWidget):
         self._max_spin.setRange(1, MAX_SERVERS)
         self._max_default = self._saved_max()
         self._max_spin.setValue(self._max_default)
+        self._max_seen = self._max_default
+        self._max_spin.valueChanged.connect(self._on_max_changed)
         self._max_spin.setFixedWidth(62)
         lay.addWidget(self._max_spin)
         tip = ("The most pods to start for the queue. If fewer are available it runs on the ones it gets.\n"
@@ -117,6 +128,8 @@ class PodControl(QWidget):
         self.strip.stop_clicked.connect(self._on_stop_clicked, queued)
         self.strip.cancel_clicked.connect(self.cancel_run, queued)
         self.strip.cancel_start.connect(self.cancel_start, queued)
+        self.strip.try_now.connect(self._try_now, queued)
+        self.strip.stop_looking.connect(lambda: self._stop_looking("you pressed Stop Looking"), queued)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll)
@@ -322,6 +335,12 @@ class PodControl(QWidget):
             n = 2
         return min(max(n, 1), MAX_SERVERS)
 
+    def _on_max_changed(self, value: int):
+        if value > self._max_seen:
+            self._look = True
+            self._last_try = time.time() - self._fill_every() + 3       # a moment to click on to 6
+        self._max_seen = value
+
     def _in_use(self) -> int:
         """Pods that fill a place: a ticked one that is staying."""
         return len([s for s in self._slots.values() if s.use and not (s.gone or s.stopping or s.stop_after)])
@@ -352,7 +371,9 @@ class PodControl(QWidget):
         offered first, otherwise it starts them without asking (Create already
         said so). Pods arrive through `joined`, no pods through launch_ended."""
         self.vanished = False
+        self._look = True
         if self._start_worker is not None or self._asking:
+            self._quiet = False         # the runs wait for this one now, so say how it ends
             return                      # already on it; its outcome will follow
         if self._retry_deadline:
             self.launch_ended.emit("retrying")
@@ -410,6 +431,7 @@ class PodControl(QWidget):
                 self.log.emit("RunPod: running pods left alone. The header button brings this list back")
             return False
         self._max_spin.setValue(dlg.max_servers)
+        self._look = True
         if not self._new_count():
             return False
         picked, starts = dlg.picked, dlg.starts
@@ -446,6 +468,7 @@ class PodControl(QWidget):
         except runpod_api.RunPodError as e:
             QMessageBox.warning(self, "RunPod", f"Couldn't reach RunPod:\n\n{e}")
             return
+        self._look = True
         want = self.max_servers - self._in_use()
         if running or want < 1:
             self._choose_or_say(running)
@@ -471,10 +494,12 @@ class PodControl(QWidget):
         self._check_limits()
         return True
 
-    def start_pods(self, want: int):
-        """Bring up as many as `want` more pods, in the background."""
+    def start_pods(self, want: int, quiet: bool = False):
+        """Bring up as many as `want` more pods, in the background. quiet: the
+        app is filling up missing pods by itself, so no pop-ups."""
         if self._start_worker is not None or want < 1:
             return
+        self._quiet, self._quiet_log = quiet, []
         w = PodStartWorker(list(self._config.get("runpod_pod_order", []) or []), want,
                            list(self._config.get("runpod_gpu_order", []) or []), skip=set(self._slots))
         w.log.connect(self._on_start_log)
@@ -484,12 +509,17 @@ class PodControl(QWidget):
         w.finished.connect(self._start_finished)
         self._start_worker = w
         self._start_result: tuple[int, str, str] | None = None      # (came up, misses, error)
-        self.log.emit(f"RunPod: looking for {'a pod' if want == 1 else f'up to {want} pods'}")
-        self.strip.set_status(f"Starting {'a pod' if want == 1 else f'up to {want} pods'}…")
+        if quiet:
+            self._looking_for = want
+            self.strip.set_status(f"Looking for {want} more: asking now…", looking=True, busy=True)
+        else:
+            self.log.emit(f"RunPod: looking for {'a pod' if want == 1 else f'up to {want} pods'}")
+            self.strip.set_status(f"Starting {'a pod' if want == 1 else f'up to {want} pods'}…")
         w.start()
         self._refresh()
 
     def cancel_start(self):
+        self._look = False              # you want no more than there are
         if self._start_worker is not None:
             self._start_worker.cancel()
             self.strip.set_status("Cancelling, and stopping any pod that was still starting…")
@@ -497,6 +527,11 @@ class PodControl(QWidget):
 
     def _on_start_log(self, msg: str):
         w = self._start_worker
+        if self._quiet:                 # every two minutes the same: keep it out of the log unless a pod comes up
+            self._quiet_log.append(f"{time.strftime('%H:%M:%S')} {msg.strip()}")
+            if w is not None and not w.cancelled:
+                self.strip.set_status(f"Looking for {self._looking_for} more  ·  {msg.strip()}", looking=True, busy=True)
+            return
         if w is not None and not w.cancelled:
             self.strip.set_status(f"Starting pods  ·  {msg.strip()}")
         self.log.emit(msg)
@@ -529,6 +564,15 @@ class PodControl(QWidget):
         came_up, misses, error = self._start_result or (0, "", "")
         cancelled, stuck = w.cancelled, dict(w.stuck)
         _retire(w)
+        self._last_try = time.time()
+        self._last_answer = self._sum_up(misses, error)
+        quiet, self._quiet = self._quiet, False
+        if quiet:
+            if came_up or stuck or cancelled:
+                for line in self._quiet_log:
+                    self._write_log("  " + line)
+            else:
+                self._write_log(f"RunPod: looked for {self._looking_for} more, {self._last_answer}")
         self.strip.set_status("")
         self._refresh()
         if stuck:
@@ -542,6 +586,8 @@ class PodControl(QWidget):
             box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             box.show()
         if came_up:
+            return
+        if quiet:                       # the pods that are up just carry on; _fill tries again
             return
         if error:
             # A key or rate-limit problem: every later try would fail the same
@@ -558,9 +604,76 @@ class PodControl(QWidget):
             self.log.emit("RunPod: still nothing free")
             self._schedule_next()
         elif self._in_use():
-            self.log.emit(f"RunPod: no more pods are available, so it carries on with {self._in_use()}")
+            self.log.emit(f"RunPod: no more pods are available now, so it carries on with {self._in_use()}")
         else:
             self._none_available(misses)
+
+    # ------------------------------------------------------------------ #
+    # Filling up to Max servers: a pod that was taken may be free later
+    # ------------------------------------------------------------------ #
+
+    def _fill_every(self) -> float:
+        """Seconds between two tries; 0 = off."""
+        return max(0, int(self._config.get("runpod_fill_interval_min", 2) or 0)) * 60
+
+    def _missing(self) -> int:
+        """How many pods to look for by itself: up to Max servers, but never
+        more than there are videos waiting for one. An unticked pod keeps its
+        place, because unticking means "fewer", not "another one"."""
+        here = [s for s in self._slots.values() if not (s.gone or s.stopping or s.stop_after)]
+        if (not self._look or not self._fill_every() or not any(s.use for s in here) or self._retry_deadline
+                or self._asking or self._work_coming() or self._over_total() or self._config.get("mode") != "runpod"):
+            return 0
+        free = sum(1 for s in here if s.use and s.run is None)      # about to take one itself
+        return max(0, min(self.max_servers - len(here), self._waiting() - free))
+
+    def _fill(self):
+        if self._start_worker is not None:
+            return
+        want = self._missing()
+        if not want:
+            if self._looking_for:
+                self._looking_for = 0
+                self.strip.set_status("")
+            return
+        every = self._fill_every()
+        if not self._looking_for:
+            self.log.emit(f"RunPod: {self._in_use()} of {count(self.max_servers, 'pod')} in use. While videos are "
+                          f"waiting it looks for {want} more every {every / 60:g} min")
+        self._looking_for = want
+        left = self._last_try + every - time.time()
+        if left <= 0:
+            self.start_pods(want, quiet=True)
+            return
+        self.strip.set_status(f"Looking for {want} more, next try in {int(left) // 60}:{int(left) % 60:02d}"
+                              + (f"  ·  {self._last_answer}" if self._last_answer else ""), looking=True)
+
+    def _sum_up(self, misses: str, error: str) -> str:
+        at = time.strftime("%H:%M")
+        if error:
+            return f"{at}: {error}"
+        lines = misses.splitlines()
+        up = [m.split(": ")[0] for m in lines if runpod_api.LEFT_ALONE in m]
+        text = f"{at}: {count(len(lines) - len(up), 'pod')} asked, none free" if len(lines) > len(up) else ""
+        if up:
+            text += ("  ·  " if text else "") + f"{', '.join(up)} is running but not used, press Add Pods to use it"
+        return text
+
+    def _try_now(self):
+        self._last_try = 0.0
+        self._fill()
+
+    def _stop_looking(self, why: str):
+        """Until Add Pods, a higher Max servers or a new start."""
+        if self._look and self._fill_every() and (self._looking_for or self._waiting()):
+            self.log.emit(f"RunPod: no longer looking for more pods ({why}). Add Pods starts it again")
+        self._look = False
+        self._looking_for = 0
+        if self._start_worker is None:
+            self.strip.set_status("")
+        elif self._quiet:
+            self._start_worker.cancel()
+            self.strip.set_status("Cancelling, and stopping any pod that was still starting…")
 
     # ------------------------------------------------------------------ #
     # Keep trying
@@ -688,6 +801,7 @@ class PodControl(QWidget):
         if slot is None or slot.stopping or slot.gone:
             return
         if slot.run is None:
+            self._stop_looking("you stopped a pod")
             self._stop(slot, "you pressed Stop", quiet=False)
             return
         box = QMessageBox(self)
@@ -703,6 +817,8 @@ class PodControl(QWidget):
         box.exec()
         if self._slots.get(pod_id) is not slot or slot.stopping or slot.gone:
             return                               # it went away while this was open
+        if box.clickedButton() in (now, after):
+            self._stop_looking("you stopped a pod")
         if box.clickedButton() is now:
             if slot.run is not None:
                 self.release_run.emit(pod_id)
@@ -808,6 +924,7 @@ class PodControl(QWidget):
         self._refresh()
 
     def _tick(self):
+        self._fill()
         if not self._slots:
             return
         now = time.time()
@@ -870,8 +987,10 @@ class PodControl(QWidget):
                             if not slot.owned else "it stops after this video" if slot.run is not None
                             else "it stops now")
                     self.log.emit(f"RunPod: {slot.name} has reached {which}: {then}")
-            if slot.limit_hit and slot.owned and slot.use and slot.run is None:
-                self._stop(slot, "spend limit")
+            if slot.limit_hit and slot.owned and slot.use:
+                self._stop_looking("a spend limit is reached")
+                if slot.run is None:
+                    self._stop(slot, "spend limit")
         if changed:
             self.servers_changed.emit()
 

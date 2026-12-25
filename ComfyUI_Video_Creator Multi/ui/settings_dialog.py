@@ -400,7 +400,6 @@ class SettingsDialog(QDialog):
         self._retry_interval.setRange(1, 120)
         self._retry_interval.setSuffix(" min")
         self._retry_interval.setValue(int(config.get("runpod_retry_interval_min", 10) or 10))
-        self._retry_interval.setToolTip("How often to sweep the pod list when every pod is busy")
         retry_row.addWidget(self._retry_interval)
         retry_row.addWidget(QLabel("for"))
         self._retry_window = QSpinBox()
@@ -410,6 +409,21 @@ class SettingsDialog(QDialog):
         self._retry_window.setValue(int(config.get("runpod_retry_window_min", 120) or 120))
         self._retry_window.setToolTip("Give up after this long and stop looking")
         retry_row.addWidget(self._retry_window)
+        self._retry_interval.setToolTip("No pod at all could be started: how often to try again, if you pick Keep Trying")
+        retry_row.addSpacing(18)
+        retry_row.addWidget(QLabel("Look for missing pods every:"))
+        self._fill_interval = QSpinBox()
+        self._fill_interval.setRange(0, 120)
+        self._fill_interval.setSuffix(" min")
+        self._fill_interval.setSpecialValueText("off")
+        self._fill_interval.setValue(int(config.get("runpod_fill_interval_min", 2) or 0))
+        self._fill_interval.setToolTip(
+            "Some pods are up, but fewer than Max servers: how often to look for the rest.\n"
+            "Only while videos are waiting in the queue. A pod it finds starts, and bills, without asking.\n"
+            "Unticked pods keep their place, and a pod you stop, or that a spend limit stops, isn't replaced.\n"
+            "0 = off: only Add Pods looks for more.")
+        retry_row.addWidget(self._fill_interval)
+        retry_row.addWidget(QLabel("0 = off"))
         retry_row.addStretch()
         pl.addLayout(retry_row)
 
@@ -1199,6 +1213,7 @@ class SettingsDialog(QDialog):
         c.set("runpod_auto_prompt", bool(self._pod_prompt.isChecked()))
         c.set("runpod_auto_stop_on_exit", bool(self._pod_autostop.isChecked()))
         c.set("runpod_retry_interval_min", int(self._retry_interval.value()))
+        c.set("runpod_fill_interval_min", int(self._fill_interval.value()))
         c.set("runpod_retry_window_min", int(self._retry_window.value()))
         c.set("alert_sound_path", self._alert_sound.text().strip())
         c.set("alert_sound_enabled", bool(self._alert_enabled.isChecked()))

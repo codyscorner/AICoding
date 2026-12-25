@@ -860,8 +860,11 @@ def wake_pods(pod_ids: list[str], want: int,
     pods = {p.get("id"): p for p in all_pods}
     avail = gpu_availability(key)
 
+    names = [p.get("name") for p in all_pods]
+
     def name(pid: str) -> str:
-        return pods[pid].get("name") or pid
+        n = pods[pid].get("name") or pid
+        return f"{n} ({pid[:4]})" if names.count(n) > 1 else n      # two pods can share a name
 
     candidates = []
     for pid in resolve_order(all_pods, pod_ids, gpu_order, log=log):
@@ -883,6 +886,7 @@ def wake_pods(pod_ids: list[str], want: int,
     waiting = iter(candidates)
     ready: list[str] = []
     fatal: list[Fatal] = []
+    told: list[bool] = []
 
     def next_candidate() -> str | None:
         with lock:
@@ -891,6 +895,10 @@ def wake_pods(pod_ids: list[str], want: int,
             pid = next(waiting, None)
             if pid is not None:
                 in_flight.add(pid)
+            elif in_flight and not told:
+                # Said now, not after the wait: asking takes seconds, booting minutes.
+                told.append(True)
+                log(f"every pod has been asked: {len(misses)} not available, waiting for {len(in_flight)} to start up")
             return pid
 
     n_places = min(max(want, 0), len(candidates))
@@ -930,9 +938,7 @@ def wake_pods(pod_ids: list[str], want: int,
     if fatal and not ready:
         raise fatal[0]
     if len(ready) < want and not cancelled():
-        log(f"{len(ready)} of {want} pod(s) came up:" if ready else "no pod could be started:")
-        for m in misses:
-            log(f"  {m}")
+        log(f"{len(ready)} of {want} pods came up" if ready else "no pod could be started")
     return len(ready)
 
 

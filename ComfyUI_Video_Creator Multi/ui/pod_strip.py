@@ -102,6 +102,8 @@ class PodStrip(QWidget):
     cancel_clicked = pyqtSignal(str)
     stop_clicked = pyqtSignal(str)
     cancel_start = pyqtSignal()
+    try_now = pyqtSignal()
+    stop_looking = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -120,19 +122,33 @@ class PodStrip(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         self._status_lbl = ElidedLabel("")
         row.addWidget(self._status_lbl, stretch=1)
-        cancel = QPushButton("✕ Cancel Start")
-        cancel.setObjectName("secondary_btn")
-        cancel.setToolTip("Stop looking for pods. One that is still starting is stopped; the ones already up stay up.")
-        cancel.clicked.connect(self.cancel_start.emit)
-        row.addWidget(cancel)
+        def button(text: str, tip: str, signal) -> QPushButton:
+            b = QPushButton(text)
+            b.setObjectName("secondary_btn")
+            b.setToolTip(tip)
+            b.clicked.connect(signal.emit)
+            row.addWidget(b)
+            return b
+
+        self._cancel = button("✕ Cancel Start", "Stop looking for pods. One that is still starting is stopped; the "
+                              "ones already up stay up.", self.cancel_start)
+        self._try = button("↻ Try Now", "Ask the pods that aren't running right away.", self.try_now)
+        self._quit = button("✕ Stop Looking", "Carry on with the pods you have. Add Pods starts looking again.",
+                            self.stop_looking)
         lay.addWidget(self._status)
         self._status.hide()
         self._scroll.hide()
         self.hide()
 
-    def set_status(self, text: str):
-        """What the pod starter is doing; "" when it isn't."""
-        self._status_lbl.setFullText(text)
+    def set_status(self, text: str, looking: bool = False, busy: bool = False):
+        """What the pod starter is doing; "" when it isn't. looking: it fills
+        up missing pods by itself; busy: it is asking them right now."""
+        if self._status_lbl.fullText() != text:
+            self._status_lbl.setFullText(text)
+        self._cancel.setVisible(not looking)
+        self._try.setVisible(looking)
+        self._try.setEnabled(not busy)
+        self._quit.setVisible(looking)
         self._status.setVisible(bool(text))
         self.setVisible(bool(text) or bool(self._rows))
 

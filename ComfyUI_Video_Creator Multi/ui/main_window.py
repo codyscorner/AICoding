@@ -140,7 +140,7 @@ class MainWindow(QMainWindow):
         self._mode_lbl = QLabel("")
         self._mode_lbl.setObjectName("subtitle")
         header.addWidget(self._mode_lbl)
-        self._pod = PodControl(self.config, self._work_coming, self)
+        self._pod = PodControl(self.config, self._work_coming, self, self._runs_waiting)
         self._pod.servers_changed.connect(self._pump_soon)
         self._pod.joined.connect(self._on_pod_joined)
         self._pod.log.connect(self._log_everywhere)
@@ -272,6 +272,10 @@ class MainWindow(QMainWindow):
         """A model check or copy is going on: idle pods are about to be used,
         so they must not be stopped now."""
         return self._transfer is not None or self._model_check is not None or self._model_check_scheduled
+
+    def _runs_waiting(self) -> int:
+        """Videos another pod could start on right away."""
+        return len(self._queue) if self._hold in ("", "watch") else 0
 
     def report_error(self, msg: str):
         """A bug in the app itself, caught by main.py. Runs from any thread."""

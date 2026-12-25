@@ -1,5 +1,11 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.2.3
+- **Looks for missing pods by itself.** With fewer pods up than Max servers and videos waiting in the queue, it asks the other pods again every 2 minutes and starts the first that is free. A line under the pods says when the next try is and what the last one brought, with **Try Now** and **Stop Looking**. Settings → RunPod → **Look for missing pods every** changes the 2 minutes, or turns it off
+- It never starts a pod without a video waiting for it, and never goes over Max servers or past a spend limit. An unticked pod keeps its place, and a pod you stop, or that a spend limit stops, isn't replaced. **Add Pods** starts the looking again
+- **The log says right away that every pod has been asked**, and how many weren't available. The refusals used to be listed once the first pod had booted, more than a minute later, which looked as if they had only just been asked
+- Pods with the same name are told apart in the log by the start of their ID
+
 ### v0.2.2
 - **Settings → RunPod → Max servers** is the number of pods the app opens with every time. The number in the main window, or in the window that offers to start the pods, now counts for that session only; it used to replace the saved one, so using 6 once made it 6 from then on. A new number in Settings also counts right away
 

@@ -10,14 +10,16 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 - [x] **Step 2 — safe to run in parallel**: name collisions, same-named images, dead pods
 - [x] **Step 3 — several pods, one queue**, with a line per pod on screen (v0.2.0)
 - [x] **Live test with two real pods** (v0.2.1, 2026-12-24): both rendering at once, the shared queue, the checkbox.
-      Not tried on real pods yet: starting and stopping them from this app, and a limit being reached
+      The user then started one from the app (the other seven were taken). Not tried on real pods yet: stopping from the app, a limit
+      being reached, and the automatic look for missing pods
 - [ ] **Step 4 — a queue that survives a restart (SQLite)**
 - [ ] Own icon (it still has Video Creator's), first EXE build
 
 ## Step 3 — several pods, one queue
 
 - **Max servers**: the default is in Settings, the number in the header counts for one session (user request, 2026-12-24). Pods are started in the saved pod order until that many are up or the list runs out.
-  If 4 are wanted and 2 are available, it runs on 2. **Add Pods** looks for more; doing that by itself is a possible later addition.
+  If 4 are wanted and 2 are available, it runs on 2. **Add Pods** looks for more, and while videos are waiting
+  the app does so by itself every 2 minutes (user request, 2026-12-24). It never makes up for a pod that was unticked, stopped by hand or stopped by a limit.
 - **One shared queue.** A pod that finishes takes the next run, so faster pods do more. Nothing is divided up in advance.
 - **A checkbox per pod: use it or not** (user request, 2026-12-24)
   - Every pod is checked by default, including one that joins later.

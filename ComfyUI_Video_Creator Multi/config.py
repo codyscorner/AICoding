@@ -36,6 +36,7 @@ class ConfigManager:
         "runpod_total_limit": 0.0,             # USD for all pods together, this session; 0 = no limit
         "runpod_idle_stop_min": 0,             # stop a pod this long after it runs out of work; 0 = off
         "runpod_spend_warn_fraction": 0.8,
+        "runpod_fill_interval_min": 2,         # with fewer pods than Max servers and videos waiting, look again this often; 0 = off
         # "Keep trying" when every pod is busy
         "runpod_retry_interval_min": 10,       # minutes between sweeps of the pod list
         "runpod_retry_window_min": 120,        # give up after this long

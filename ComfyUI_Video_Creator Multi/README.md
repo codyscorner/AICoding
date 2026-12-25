@@ -1,6 +1,6 @@
 # ComfyUI Video Creator Multi
 
-Version: 0.2.2
+Version: 0.2.3
 
 **In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, and it was first run on two real ones for v0.2.1. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
 
@@ -8,6 +8,7 @@ It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\Comf
 
 ### Recent changes
 
+- **v0.2.3** — with fewer pods than Max servers and videos waiting, it looks for the missing pods every 2 minutes
 - **v0.2.2** — a default for Max servers in Settings; the number in the window counts for that session only
 - **v0.2.1** — first run on real pods. Spend limits now work (spend always read $0.00), pods that were already running now get work, and a pod that lost its GPU is noticed
 - **v0.2.0** — several pods share one queue: Max servers, a line per pod with a checkbox (use it or not), Cancel and Stop, a total spend limit, idle stop per pod. A failed start can no longer leave a pod billing
@@ -21,7 +22,8 @@ It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\Comf
 2. Each pod gets a line under the header. It takes the next run from the queue whenever it is free.
 3. **Need a pod for something else? Untick it.** It finishes its video, takes no more, and keeps running (and billing). Tick it to put it back to work.
 4. **Stop** ends one pod's billing. If it is rendering, choose *After This Video* or *Stop Now* (the video goes back in the queue).
-5. In Settings → RunPod, set the **spend limit** per pod and for all pods together, and the **idle stop**. Two pods can each reach the per-pod limit, so set the total too.
+5. **Fewer pods than you asked for?** While videos are waiting it asks the others again every 2 minutes and starts the first that is free. **Add Pods** asks right away. A stopped pod gives up its card, and someone else can rent it within minutes, so keep a pod you'll need again soon.
+6. In Settings → RunPod, set the **spend limit** per pod and for all pods together, and the **idle stop**. Two pods can each reach the per-pod limit, so set the total too.
 
 All pods must use the same network volume: the model check looks at that one volume.
 
@@ -110,6 +112,7 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 | `runpod_spend_limit` | USD one pod may cost each time it is started (0 = off) |
 | `runpod_total_limit` | USD all pods together may cost while the app is open (0 = off) |
 | `runpod_idle_stop_min` | Stop a pod this many minutes after it runs out of work; 10-minute steps, 0 = off |
+| `runpod_fill_interval_min` | Minutes between looks for missing pods while videos are waiting (default 2, 0 = off) |
 | `runpod_retry_interval_min` | Minutes between sweeps when every pod is busy |
 | `runpod_retry_window_min` | Give up looking after this long |
 | `alert_sound_path` | Sound played when a pod is found, when giving up, and when a queue of 2+ runs finishes |

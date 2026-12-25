@@ -67,7 +67,7 @@ class FakeRunPod:
         with self.lock:
             self.started.append(i)
         if i in self.busy:
-            raise runpod_api.Unavailable("no GPU free on that machine")
+            raise runpod_api.NotStarted("no GPU free on that machine")
         if i in self.slow:
             self.pods[i] = {**self.pods[i], "status": "STARTING"}
             t = threading.Timer(self.slow[i], lambda: self.pods[i]["status"] == "STARTING" and self.up(i))
@@ -414,6 +414,163 @@ class Checkbox(Window):
         self.win._pod._btn.click()
         self.spin(lambda: "c" in self.win._pod._slots, "a third pod")
         self.assertEqual([s.id for s in self.win._pod.servers()], [i for i in self.win._pod._slots if i != "b"])
+
+
+class Filling(Window):
+    """One pod is up, the rest were taken: looking for them by itself."""
+    EVERY = 0.3
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(pc.PodControl, "_fill_every", lambda c: self.EVERY * c._config.get("runpod_fill_interval_min"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.cfg.set("runpod_fill_interval_min", 1)
+        self.pod = self.win._pod
+        self.pod._tick_timer.setInterval(30)
+        self.rp.busy = {"b", "c"}
+
+    def one_up(self, n=5):
+        for c in self.rp.comfy.values():
+            c.render_time = 60
+        self.queue(n)
+        self.spin(lambda: self.done("a") == 1 and self.pod._start_worker is None, "a renders, the rest is taken")
+
+    def rounds(self):
+        return self.rp.started.count("c")
+
+    def no_more_tries(self, why):
+        self.spin(lambda: self.pod._start_worker is None, "last try over")
+        before = list(self.rp.started)
+        self.settle(4 * self.EVERY)
+        self.assertEqual(self.rp.started, before, why)
+        self.assertFalse(self.pod.strip._quit.isVisibleTo(self.pod.strip))
+
+    def test_a_pod_that_frees_up_later_is_found_and_joins(self):
+        self.one_up()
+        self.spin(lambda: self.rounds() >= 4, "asked again and again")
+        self.assertEqual(self.popups, [])
+        self.assertEqual(self.pod_log().count(" unavailable: "), 2, "only the first round is written out")
+        self.assertIn("looked for 1 more, ", self.pod_log())
+        self.rp.busy = {"b"}
+        self.spin(lambda: self.done("c") == 1, "c is found and renders")
+        self.no_more_tries("two is the most")
+        self.assertEqual((self.rp.stopped, self.done("a")), ([], 1), "a was left alone")
+        self.finish_renders()
+        for i in "ac":
+            self.row(i).cancel.click()
+        self.spin(lambda: not self.win._runs and not self.win._queue, "the rest is done")
+
+    def test_says_what_it_is_doing(self):
+        with mock.patch.object(Filling, "EVERY", 60):
+            self.one_up()
+            strip = self.pod.strip
+            self.spin(lambda: strip._quit.isVisibleTo(strip), "the status line")
+            self.assertRegex(strip._status_lbl.fullText(), r"^Looking for 1 more, next try in 0:\d\d  ·  \d\d:\d\d: 2 pods asked, none free$")
+            self.assertTrue(any("1 of 2 pods in use. While videos are waiting it looks for 1 more" in line for line in self.log()))
+            before = self.rounds()
+            strip._try.click()
+            self.spin(lambda: self.rounds() == before + 1, "Try Now asks right away")
+
+    def test_nothing_waiting_nothing_started(self):
+        self.one_up(1)
+        self.no_more_tries("no video is waiting")
+        self.queue(1, first=1)
+        self.spin(lambda: self.rounds() >= 3, "a video waits, so it looks")
+
+    def test_never_more_pods_than_waiting_videos(self):
+        self.pod._max_spin.setValue(3)
+        self.one_up(2)
+        self.rp.busy = set()
+        self.spin(lambda: self.done("b") == 1, "one more pod")
+        self.no_more_tries("no video left for a third")
+        self.assertEqual(sorted(self.pod._slots), ["a", "b"])
+
+    def test_an_unticked_pod_is_not_replaced(self):
+        self.rp.busy = {"c"}
+        self.both_rendering(5)
+        self.row("b").use.click()
+        self.rp.busy = set()
+        self.no_more_tries("unticked means fewer pods, not another one")
+        self.assertNotIn("c", self.rp.started)
+
+    def test_a_pod_stopped_by_hand_is_not_replaced(self):
+        self.rp.busy = {"c"}
+        self.both_rendering(5)
+
+        def now(box):
+            btn = next(b for b in box.buttons() if b.text() == "Stop Now")
+            box.clickedButton = lambda: btn
+            return 0
+        self.on_box = now
+        self.rp.busy = set()
+        self.row("b").stop.click()
+        self.spin(lambda: self.rp.stopped == ["b"], "b stops")
+        self.no_more_tries("you stopped it")
+        self.on_pods = lambda dlg: self.fail("nothing else is running")
+        self.pod._stopped.clear()
+        self.pod._btn.click()
+        self.spin(lambda: len(self.pod._slots) == 2, "Add Pods does look")
+        self.assertTrue(self.pod._look)
+
+    def test_a_pod_stopped_by_a_limit_is_not_replaced(self):
+        self.cfg.set("runpod_spend_limit", 5.0)
+        self.rp.busy = {"c"}
+        self.both_rendering(6)
+        self.rp.up("b", uptime=6 * 3600)
+        self.spin(lambda: self.slot("b").limit_hit, "limit reached")
+        self.rp.busy = set()
+        self.row("b").cancel.click()
+        self.spin(lambda: self.rp.stopped == ["b"], "b stops")
+        self.no_more_tries("a fresh pod would start a fresh limit")
+
+    def test_a_pod_that_died_is_replaced(self):
+        self.rp.busy = {"c"}
+        self.both_rendering(5)
+        self.rp.busy = {"b"}
+        self.rp.down("b")
+        self.spin(lambda: self.done("c") == 1, "c takes its place")
+
+    def test_off_means_off(self):
+        self.cfg.set("runpod_fill_interval_min", 0)
+        self.one_up()
+        self.no_more_tries("off in Settings")
+
+    def test_stop_looking_and_raising_max(self):
+        self.one_up()
+        self.spin(lambda: self.rounds() >= 3, "looking")
+        self.pod.strip._quit.click()
+        self.spin(lambda: not self.pod._look, "off")
+        self.no_more_tries("you turned it off")
+        self.pod._max_spin.setValue(3)
+        before = self.rounds()
+        self.spin(lambda: self.rounds() > before, "a higher number looks again")
+
+    def test_errors_make_no_pop_ups_and_it_goes_on(self):
+        self.one_up()
+
+        def refuse(*_a, **_k):
+            raise runpod_api.Fatal("Can't reach RunPod")
+        with mock.patch.object(runpod_api, "gpu_availability", refuse):
+            self.spin(lambda: "Can't reach RunPod" in self.pod._last_answer, "a try that failed")
+        self.rp.busy = set()
+        self.spin(lambda: len(self.pod._slots) == 2, "the next try works")
+        self.assertEqual(self.popups, [])
+
+    def test_runs_that_lose_their_last_pod_wait_for_a_try_that_is_going_on(self):
+        self.one_up(3)
+        self.rp.busy, self.rp.slow["b"] = {"c", "a"}, 1.0
+        self.spin(lambda: "b" in self.rp.started[3:] and self.pod._quiet, "b is starting")
+        self.rp.down("a")
+        self.spin(lambda: self.done("b") == 1, "b takes over", secs=25)
+        self.assertEqual(self.popups, [])
+
+    def test_a_pod_running_elsewhere_is_pointed_out_not_taken(self):
+        self.one_up()
+        self.rp.up("c")
+        self.spin(lambda: "Pod C is running but not used" in self.pod._last_answer, "says so")
+        self.settle()
+        self.assertEqual(list(self.pod._slots), ["a"])
 
 
 class Trouble(Window):
@@ -880,6 +1037,27 @@ class NeverLeftBilling(Window):
         shown = [w.text() for w in APP.topLevelWidgets() if isinstance(w, mw.QMessageBox) and w.isVisible()]
         self.assertTrue(any("could not be stopped: Pod A" in t for t in shown), shown)
         self.assertEqual(read_session(self.tmp / pc.SESSION_FILE).get("a"), False)
+
+
+class Asking(Window):
+    IDS = "abcd"
+
+    def test_every_pod_is_asked_before_the_first_one_is_up_and_the_log_says_so(self):
+        """24 December: one of eight pods was free, and the refusals were only listed after it had booted."""
+        self.rp.busy, self.rp.slow["a"] = {"b", "c", "d"}, 1.0
+        self.rp.pods["d"]["name"] = "Pod C"
+        t = time.time()
+        self.win._pod._btn.click()
+        self.spin(lambda: len(self.rp.started) == 4, "all asked")
+        self.spin(lambda: any("every pod has been asked: 3 not available, waiting for 1 to start up" in x for x in self.log()), "says so")
+        self.assertLess(time.time() - t, 0.8)
+        self.assertNotIn("a", self.win._pod._slots)
+        self.spin(lambda: "a" in self.win._pod._slots, "a is up")
+        self.spin(lambda: "1 of 2 pods came up" in self.log()[-1], "the end")
+        text = "\n".join(self.log())
+        self.assertEqual(text.count("no GPU free on that machine"), 3, "each refusal once")
+        self.assertIn("Pod C (c) unavailable", text)
+        self.assertIn("Pod C (d) unavailable", text)
 
 
 class Pieces(unittest.TestCase):
