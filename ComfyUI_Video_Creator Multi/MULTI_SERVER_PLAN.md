@@ -71,3 +71,10 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 - Never create or terminate a pod; only start and stop existing ones.
 - Starting pods costs money, so live tests are agreed with the user first.
 - Handing out runs happens on the GUI thread only, so two pods can never take the same run.
+
+## Pods with different ComfyUI templates on one volume (found 2026-12-25)
+
+- RunPod's ComfyUI images from `runpod/containers` (4.x) need `COMFYUI_PASSWORD` (12+ characters) for every request; 401 without it. Reason, from RunPod's change #238 of 2026-11-17: anyone with the pod's URL could run code on it through ComfyUI-Manager. The app handles it since v0.3.1.
+- ComfyUI's program files are on the shared volume (`runpod-slim/ComfyUI`), and the start script of 4.x and of 1.4.7 replaces them with the image's own version when they differ. So the pod that starts last decides the version for all, also under a pod that is rendering. The new pod put 0.48.0 there on 2026-12-25 15:37.
+- Not tested: how the older images run on those newer files, or two templates at the same time. Safest is the same template on every pod.
+- Idea: warn, or leave a pod alone, when its image differs from the image of the pods in use.

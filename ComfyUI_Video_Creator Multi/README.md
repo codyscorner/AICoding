@@ -1,6 +1,6 @@
 # ComfyUI Video Creator Multi
 
-Version: 0.3.0
+Version: 0.3.1
 
 **In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, and it was first run on two real ones for v0.2.1. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
 
@@ -8,6 +8,7 @@ It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\Comf
 
 ### Recent changes
 
+- **v0.3.1** — works with pods whose ComfyUI asks for a password (RunPod's newer ComfyUI images). Nothing to type: the app gets it from RunPod
 - **v0.3.0** — the queue is saved: closing the app or a crash no longer loses the videos that weren't finished. It asks about them the next time it opens
 - **v0.2.3** — with fewer pods than Max servers and videos waiting, it looks for the missing pods every 2 minutes
 - **v0.2.2** — a default for Max servers in Settings; the number in the window counts for that session only
