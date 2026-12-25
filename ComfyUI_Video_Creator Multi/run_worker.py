@@ -112,6 +112,7 @@ class RunRequest:
     steps: int | None = None                      # None = leave the workflow as is
     megapixels: float | None = None
     history_index: int | None = None              # this run's own prompt-history entry
+    history_time: str = ""                         # that entry's timestamp: the index moves when entries are deleted
     turbo_enabled: bool | None = None              # None = leave the workflow's turbo wiring as-is
     output_dir_override: Path | None = None        # Library → Reuse Settings: save back into that video's own folder
     prompt_preview: str = ""                       # positive prompt text — queue view only
@@ -119,6 +120,7 @@ class RunRequest:
     thumb_path: Path | None = None                 # the frame this run starts from — queue view only
     output_name: str = ""                          # Text → Video: what to name the file, since there is no source
     restarts: int = 0                              # times it was started over because the server died mid-render
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex, compare=False)     # its row in the saved queue
 
     @property
     def tab_label(self) -> str:
@@ -188,6 +190,7 @@ class RunWorker(QThread):
         self._cfg = config
         self._req = req
         self._name = name
+        self.outcome: tuple[list, dict] | None = None      # what finished_ok reports, for when nobody hears it
         self._cancelled = False
         self._released = False
         self._prompt_id = ""
@@ -342,6 +345,7 @@ class RunWorker(QThread):
             if "step_seconds" in timing:
                 done += f", {timing['sampler_steps']} steps @ {timing['step_seconds']:.2f} s/step"
             self._log(done + ")")
+            self.outcome = (results, timing)
             self.finished_ok.emit(results, timing)
         except _Cancelled:
             self._on_cancelled()

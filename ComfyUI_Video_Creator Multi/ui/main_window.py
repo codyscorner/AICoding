@@ -17,6 +17,7 @@ import runpod_api
 from config import ConfigManager
 from fleet import RunProgress, Server
 from media_tools import extract_thumbnail, resolve_ffmpeg
+from queue_store import ASIDE, QUEUE_FILE, RENDERING, WAITING, QueueStore
 from run_worker import RunRequest, RunWorker, ServerProbe, _base_stem, _workflow_labels
 from processed import processed_sources
 from ui.library_tab import LibraryTab
@@ -71,6 +72,11 @@ class MainWindow(QMainWindow):
         self._queue: list[RunRequest] = []
         self._runs: dict[str, ActiveRun] = {}        # server id -> what it is rendering
         self._down: set[str] = set()                 # server ids not known to answer
+        # Everything unfinished is also on disk, see queue_store.py.
+        self._store = QueueStore(Path(config.get("_base_dir", ".")) / QUEUE_FILE)
+        self._saved: list[RunRequest] = []           # from last time, not in the queue
+        self._cut_off = 0                            # how many of those were being rendered
+        self._save_due = False
         self._probes: dict[str, ServerProbe] = {}    # server id -> check going on
         self._fails: dict[str, list[RunRequest]] = {}    # server id -> failed runs since its last good one
         self._batch_runs = 0            # runs since the app was last idle; 2+ = a queue, alerted on finish
@@ -94,6 +100,7 @@ class MainWindow(QMainWindow):
         # missing ones copied across; then they go through _start_checked.
         self._model_queue: list[RunRequest] = []
         self._model_batch: list[RunRequest] = []
+        self._in_model_check: dict[str, RunRequest] = {}     # every run at that stage, also while a question is open
         self._model_check: model_sync.ModelCheckWorker | None = None
         self._model_check_scheduled = False
         self._transfer: model_sync.TransferWorker | None = None
@@ -115,6 +122,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1280, 940)
         self._build_ui()
         self._internal_error.connect(self._log_everywhere)
+        self._load_saved()
 
     # ------------------------------------------------------------------ #
     # UI
@@ -266,7 +274,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._init_tab_splits)
             # After the window is actually on screen, so the prompt has a
             # parent to centre on rather than appearing behind it.
-            QTimer.singleShot(200, self._pod.check_on_launch)
+            QTimer.singleShot(200, self._on_opened)
 
     def _work_coming(self) -> bool:
         """A model check or copy is going on: idle pods are about to be used,
@@ -379,28 +387,147 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
 
     def _start(self, req: RunRequest):
+        if self._may_start():
+            self._enqueue([req])
+
+    def _may_start(self) -> bool:
+        """Is everything there to render with? Says so if not."""
         # RunPod mode with no URL yet is fine: starting a pod fills it in.
         if not self.config.server_url() and not (self.config.is_runpod() and self._pod.can_start()):
             QMessageBox.warning(self, "No server", "Set the ComfyUI URL for the selected mode in Settings first.")
-            return
+            return False
         limit = self._pod.limit_message() if self.config.is_runpod() else ""
         if limit:
             QMessageBox.warning(self, "Spend limit reached", limit)
-            return
+            return False
         if not (self.config.get("output_dir", "") or "").strip():
             QMessageBox.warning(self, "No output folder", "Set the Output folder in Settings first.")
-            return
+            return False
         self.config.save()
+        return True
+
+    def _enqueue(self, reqs: list[RunRequest]):
+        self._save_soon()
         if (self._runs or self._work_coming()) and not self._hold:
-            self._submit(req)               # a server is in use, so there is one
+            for req in reqs:
+                self._submit(req)           # a server is in use, so there is one
             return
-        self._queue.append(req)
+        first = len(self._queue) + 1
+        self._queue += reqs
         if self._hold in ("", "stopped"):
-            self._panel_for(req).show_preparing("Checking that ComfyUI is running…")
+            self._panel_for(reqs[0]).show_preparing("Checking that ComfyUI is running…")
             self._check_servers()           # one check covers a whole multi-select
         elif self._hold != "checking":
-            self._panel_for(req).append_log(f"Held #{len(self._queue)}, {self._hold_reason()}: {req.describe()}")
+            for i, req in enumerate(reqs, first):
+                self._panel_for(req).append_log(f"Held #{i}, {self._hold_reason()}: {req.describe()}")
             self._refresh_queue()
+
+    # ------------------------------------------------------------------ #
+    # The saved queue
+    # ------------------------------------------------------------------ #
+
+    def _load_saved(self):
+        """What was unfinished when the app last closed. It is only shown for
+        now: rendering costs money, so it waits for _on_opened to ask."""
+        found = self._store.load()
+        self._saved = [req for req, _state in found]
+        self._cut_off = sum(state == RENDERING for _req, state in found)
+        for note in self._store.notes:
+            self._log_everywhere(note)
+        self._say_not_saved()
+        self._update_queue_label()
+
+    def _on_opened(self):
+        """The window is on screen: ask about last time's videos first, then
+        about the pods to render them on."""
+        wanted = bool(self._saved) and self._ask_saved()
+        chosen = self._pod.check_on_launch()
+        if wanted:
+            self._queue_saved(no_pods=chosen is False and self.config.is_runpod())
+
+    def _ask_saved(self) -> bool:
+        n, cut = len(self._saved), self._cut_off
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Videos from last time")
+        box.setText(f"{n} video{'s were' if n != 1 else ' was'} not finished when the app closed.")
+        box.setInformativeText(
+            (f"{cut} of them {'were' if cut != 1 else 'was'} being rendered and will start from the beginning.\n\n"
+             if cut else "")
+            + f"Add {'them' if n != 1 else 'it'} to the queue now? With Not Now {'they stay' if n != 1 else 'it stays'} "
+              "saved, and you can add them later under View Queue.")
+        add = box.addButton("Add to Queue", QMessageBox.ButtonRole.AcceptRole)
+        later = box.addButton("Not Now", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(add)
+        box.setEscapeButton(later)
+        box.exec()
+        return box.clickedButton() is add
+
+    def _queue_saved(self, no_pods: bool = False):
+        """Put last time's videos in the queue. no_pods: the user has just
+        chosen not to start any, so they wait there for Start Pods."""
+        if not self._saved or not self._may_start():
+            return
+        gone = {}
+        for req in self._saved:
+            missing = next((p for p in (req.workflow_path, req.source_path) if p is not None and not p.is_file()), None)
+            if missing is not None:
+                gone[req.uid] = missing
+        ready = [req for req in self._saved if req.uid not in gone]
+        self._saved = [req for req in self._saved if req.uid in gone]
+        if ready:
+            n = len(ready)
+            self._panel_for(ready[0]).append_log(f"{n} saved video{'s' if n != 1 else ''} from last time added to the queue")
+            if no_pods:
+                self._queue += ready
+                self._set_hold("stopped")
+            else:
+                self._enqueue(ready)
+        self._refresh_queue()
+        if gone:
+            files = list(dict.fromkeys(str(p) for p in gone.values()))
+            more = len(files) - 8
+            QMessageBox.warning(
+                self, "Files not found",
+                f"{len(gone)} saved video{'s' if len(gone) != 1 else ''} can't be made, because the picture or the "
+                "workflow isn't there:\n\n" + "\n".join(files[:8]) + (f"\n…and {more} more" if more > 0 else "")
+                + "\n\nThey stay saved. Put the files back and press Add to Queue under View Queue, or delete them there.")
+
+    def _delete_saved(self):
+        n = len(self._saved)
+        if n and QMessageBox.question(
+                self, "Delete saved videos?",
+                f"Forget the {n} unfinished video{'s' if n != 1 else ''} from last time? They can't be brought back.\n\n"
+                "The queue and your finished videos aren't touched.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self._saved = []
+            self._update_queue_label()
+
+    def _save_soon(self):
+        """_save_queue, once the current event is done: a multi-select of 50
+        is written once."""
+        if not self._save_due and not self._closing:
+            self._save_due = True
+            QTimer.singleShot(0, self._save_queue)
+
+    def _save_queue(self):
+        self._save_due = False
+        problem = self._store.problem
+        self._store.save(
+            [(r.req, RENDERING) for r in self._runs.values() if r.result != "done"]
+            + [(req, WAITING) for req in self._waiting()]
+            + [(req, ASIDE) for req in self._saved])
+        if self._store.problem != problem:
+            self._say_not_saved()
+
+    def _say_not_saved(self):
+        if self._store.problem:
+            self._log_everywhere(f"⚠ The queue isn't being saved: {self._store.problem}")
+
+    def _waiting(self) -> list[RunRequest]:
+        """Every run that hasn't started, also those in the model check."""
+        return [*self._queue, *self._in_model_check.values()]
 
     # ------------------------------------------------------------------ #
     # Handing out the queue
@@ -639,6 +766,7 @@ class MainWindow(QMainWindow):
             # arrive in the same event-loop turn — a multi-select queues one
             # per image — are checked together, in one pass.
             self._model_queue.append(req)
+            self._in_model_check[req.uid] = req
             if not self._model_check_scheduled and not self._runs:
                 # Nothing is running, so the panel still shows the last run's
                 # DONE bar — show that work has begun (model check can take
@@ -655,6 +783,7 @@ class MainWindow(QMainWindow):
     def _start_checked(self, req: RunRequest):
         """Queue a request whose models are known to be in place; it starts
         at once if a server is free."""
+        self._in_model_check.pop(req.uid, None)
         self._queue.append(req)
         if not self._hold:                  # else the servers went away during the model check
             self._dispatch()
@@ -724,6 +853,8 @@ class MainWindow(QMainWindow):
             self._start_checked(req)
 
     def _drop_batch(self, batch: list[RunRequest], why: str):
+        for req in batch:
+            self._in_model_check.pop(req.uid, None)
         if batch:
             self._panel_for(batch[0]).append_log(
                 f"{len(batch)} run{'s' if len(batch) != 1 else ''} not started — {why}")
@@ -949,8 +1080,12 @@ class MainWindow(QMainWindow):
             run.panel.draw_progress()
 
     def _on_done(self, run: ActiveRun, paths: list, timing: dict | None = None):
+        if run.result == "done":
+            return                          # closeEvent has already seen to it
         run.result = "done"
         run.panel.on_done(list(paths), run.req, timing)
+        if self._closing:
+            return
         self._library.refresh()
         # The source of what just finished now has a video, so it drops out of the picker
         self._refresh_processed_picker()
@@ -1059,10 +1194,11 @@ class MainWindow(QMainWindow):
         tooltip = "\n".join(f"{i + 1}. {r.describe()}" for i, r in enumerate(self._queue))
         next_up = f"{self._queue[0].source_name} ({self._queue[0].workflow_label})" if self._queue else ""
         for p in self._panels.values():
-            p.set_queue_status(n, tooltip, next_up, self._hold_reason(), len(self._runs))
+            p.set_queue_status(n, tooltip, next_up, self._hold_reason(), len(self._runs), len(self._saved))
         self._refresh_queue_badges()
         if self._queue_dlg is not None:
-            self._queue_dlg.set_items(self._running(), list(self._queue))
+            self._queue_dlg.set_items(self._running(), list(self._queue), self._saved)
+        self._save_soon()
 
     def _running(self) -> list[tuple[RunRequest, str]]:
         return [(r.req, r.server.name) for r in self._runs.values()]
@@ -1098,8 +1234,10 @@ class MainWindow(QMainWindow):
             dlg.move_requested.connect(self._move_queued)
             dlg.next_requested.connect(self._move_queued_to_next)
             dlg.clear_requested.connect(self._clear_queue)
+            dlg.add_saved_requested.connect(self._queue_saved)
+            dlg.delete_saved_requested.connect(self._delete_saved)
             self._queue_dlg = dlg
-        self._queue_dlg.set_items(self._running(), list(self._queue))
+        self._queue_dlg.set_items(self._running(), list(self._queue), self._saved)
         self._queue_dlg.show()
         self._queue_dlg.raise_()
         self._queue_dlg.activateWindow()
@@ -1114,6 +1252,8 @@ class MainWindow(QMainWindow):
         for i, queued in enumerate(self._queue):
             if queued.fingerprint() == fp:
                 return f"queue position {i + 1}"
+        if any(req.fingerprint() == fp for req in self._saved):
+            return "a video saved from last time (see View Queue)"
         return ""
 
     def _remove_queued(self, index: int):
@@ -1300,10 +1440,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
 
     def closeEvent(self, event):
-        n, held = len(self._runs), len(self._queue)
-        if n or held:
-            parts = ([f"{n} video{'s are' if n != 1 else ' is'} still rendering and will be cancelled"] if n else []) + (
-                [f"{held} run{'s are' if held != 1 else ' is'} waiting in the queue, which isn't saved"] if held else [])
+        n, held, kept = len(self._runs), len(self._waiting()), not self._store.problem
+        if n or (held and not kept):        # a saved queue loses nothing, so there is nothing to ask
+            parts = []
+            if n:
+                parts.append(f"{n} video{'s are' if n != 1 else ' is'} still rendering and will be " + (
+                    f"stopped. {'They are' if n != 1 else 'It is'} saved, and can start over the next time you open the app"
+                    if kept else "cancelled"))
+            if held:
+                parts.append(f"{held} run{'s are' if held != 1 else ' is'} waiting in the queue, which "
+                             + ("is saved too" if kept else "isn't saved"))
             ans = QMessageBox.question(
                 self, "Quit now?", ".\n".join(parts) + ".\n\nQuit anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
@@ -1316,7 +1462,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._closing = True
-        self._queue.clear()
+        self._save_queue()                  # now, in case Windows is shutting down and doesn't wait
         for run in self._runs.values():
             run.worker.cancel()
         if self._transfer is not None:
@@ -1325,6 +1471,11 @@ class MainWindow(QMainWindow):
         until = time.time() + 6
         for run in self._runs.values():
             run.worker.wait(max(100, int((until - time.time()) * 1000)))
+            if run.worker.outcome is not None:          # its video was saved after all: don't make it again
+                self._on_done(run, *run.worker.outcome)
+        self._save_queue()
+        self._store.close()
+        self._queue.clear()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             failed = self._pod.shutdown(stop)

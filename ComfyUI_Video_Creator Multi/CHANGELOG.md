@@ -1,5 +1,17 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.3.0
+- **The queue is saved.** Every video that isn't finished (being rendered, waiting, or in the model check) is kept in `video_creator_queue.db` next to the settings, written each time the queue changes. A crash, a power cut or closing the app no longer loses it
+- **When the app opens it asks** whether to add the unfinished videos to the queue, before it asks about pods. Nothing starts by itself. A video that was being rendered starts from the beginning. After **Not Now** they stay saved: the line under Create says how many there are, and **View Queue** lists them with **Add to Queue** and **Delete Saved**
+- A saved video whose picture or workflow is gone isn't added; it stays saved and you are told which file is missing
+- **Quitting only asks "Quit now?" when a video is rendering**, because waiting ones are safe now
+- A video that finishes while the app is closing is recorded in the prompt history and isn't made again
+- Two copies of the app opened from the same folder can't both load the same queue. The second one works, but says that its queue isn't saved
+- A damaged queue file is kept as a `.bak` and a new one is started
+- **Fix: a result could be attached to the wrong prompt-history entry** when entries of that workflow were deleted while the run was waiting
+- **Fix: a long file name in the queue line** under Create is shortened instead of being cut off or widening the window
+- Tests: `test_saved_queue.py`, including a program that is really killed halfway
+
 ### v0.2.3
 - **Looks for missing pods by itself.** With fewer pods up than Max servers and videos waiting in the queue, it asks the other pods again every 2 minutes and starts the first that is free. A line under the pods says when the next try is and what the last one brought, with **Try Now** and **Stop Looking**. Settings → RunPod → **Look for missing pods every** changes the 2 minutes, or turns it off
 - It never starts a pod without a video waiting for it, and never goes over Max servers or past a spend limit. An unticked pod keeps its place, and a pod you stop, or that a spend limit stops, isn't replaced. **Add Pods** starts the looking again

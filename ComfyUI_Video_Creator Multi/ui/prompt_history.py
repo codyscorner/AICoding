@@ -182,9 +182,11 @@ def _same_run(a: dict, b: dict) -> bool:
 
 def append_entry(workflow_path: Path, entry: dict) -> int:
     """Append unless it exactly repeats the latest entry (same prompt AND
-    same settings). Returns the index of the entry that now represents it."""
+    same settings). Returns the index of the entry that now represents it,
+    and puts that entry's timestamp in ``entry``."""
     entries = load_history(workflow_path)
     if entries and _same_run(entries[-1], entry):
+        entry["timestamp"] = entries[-1].get("timestamp", "")
         return len(entries) - 1
     entries.append(entry)
     save_history(workflow_path, entries)
@@ -199,6 +201,7 @@ def find_or_append_entry(workflow_path: Path, entry: dict) -> int:
     entries = load_history(workflow_path)
     for i in range(len(entries) - 1, -1, -1):
         if _same_run(entries[i], entry):
+            entry["timestamp"] = entries[i].get("timestamp", "")
             return i
     entries.append(entry)
     save_history(workflow_path, entries)
@@ -268,8 +271,18 @@ def delete_entries(workflow_path: Path, targets: list[dict]) -> None:
                                  if not any(entry_matches(e, t) for t in targets)])
 
 
+def _still_at(entries: list[dict], index: int, when: str) -> int:
+    """Where the entry recorded at ``index`` with timestamp ``when`` is now.
+    Entries can be deleted while a run waits, and with a saved queue that can
+    be days. -1 if it is gone, or can't be told apart from another one."""
+    if not when or (0 <= index < len(entries) and entries[index].get("timestamp") == when):
+        return index
+    same = [i for i, e in enumerate(entries) if e.get("timestamp") == when]
+    return same[0] if len(same) == 1 else -1
+
+
 def add_results(workflow_path: Path, index: int, results: list[str],
-                timing: dict | None = None, source: str = "") -> None:
+                timing: dict | None = None, source: str = "", when: str = "") -> None:
     """Attach a finished run's output names — and how long it took — to
     the entry written when it was queued. ``timing`` is the worker's
     ``run_timing`` dict; its keys land on the entry as-is (``run_seconds``,
@@ -279,8 +292,10 @@ def add_results(workflow_path: Path, index: int, results: list[str],
     result file in ``sources`` so one entry can hold runs over several
     images and the Library still shows the right one for each file. A
     ``seed`` key in ``timing`` is the seed the run actually used and is
-    stored the same way, in ``seeds`` (v2.21.2)."""
+    stored the same way, in ``seeds`` (v2.21.2). ``when`` is the entry's
+    timestamp, to find it again if the index has moved."""
     entries = load_history(workflow_path)
+    index = _still_at(entries, index, when)
     if 0 <= index < len(entries):
         existing = entries[index].setdefault("results", [])
         for r in results:

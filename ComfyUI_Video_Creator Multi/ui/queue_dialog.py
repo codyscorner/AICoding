@@ -14,7 +14,7 @@ from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ui.styles import COLORS
@@ -51,6 +51,7 @@ QHeaderView::section {{
 }}
 """
 RUNNING_ROW = -1          # Qt.UserRole marker for a "running now" row
+SAVED_ROW = -2            # and for one saved from last time that isn't in the queue
 
 
 class QueueDialog(QDialog):
@@ -58,6 +59,8 @@ class QueueDialog(QDialog):
     move_requested = pyqtSignal(int, int)     # index, delta (-1 up / +1 down)
     next_requested = pyqtSignal(int)          # index to pull to the front of the queue
     clear_requested = pyqtSignal()
+    add_saved_requested = pyqtSignal()
+    delete_saved_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -85,6 +88,25 @@ class QueueDialog(QDialog):
         hint.setObjectName("subtitle")
         hint.setWordWrap(True)
         lay.addWidget(hint)
+
+        self._saved_bar = QWidget()
+        saved = QHBoxLayout(self._saved_bar)
+        saved.setContentsMargins(0, 0, 0, 0)
+        saved.setSpacing(8)
+        self._saved_lbl = QLabel("")
+        saved.addWidget(self._saved_lbl)
+        add_btn = QPushButton("＋ Add to Queue")
+        add_btn.setToolTip("Put them at the end of the queue, in the order they had")
+        add_btn.clicked.connect(self.add_saved_requested.emit)
+        delete_btn = QPushButton("✕ Delete Saved")
+        delete_btn.setToolTip("Forget these videos. Finished videos aren't touched")
+        delete_btn.clicked.connect(self.delete_saved_requested.emit)
+        for b in (add_btn, delete_btn):
+            b.setObjectName("secondary_btn")
+            saved.addWidget(b)
+        saved.addStretch()
+        self._saved_bar.hide()
+        lay.addWidget(self._saved_bar)
 
         self._tree = QTreeWidget()
         self._tree.setColumnCount(len(COLS))
@@ -144,9 +166,10 @@ class QueueDialog(QDialog):
 
     # ------------------------------------------------------------------ #
 
-    def set_items(self, running: list, queued: list):
+    def set_items(self, running: list, queued: list, saved: list = ()):
         """running: (RunRequest, server name) for every run going on; queued:
-        the ones waiting, in the order they'll run."""
+        the ones waiting, in the order they'll run; saved: the ones from last
+        time that aren't in the queue."""
         keep = self._selected_index()
         self._tree.clear()
 
@@ -167,6 +190,17 @@ class QueueDialog(QDialog):
             item = self._make_item(str(i + 1), req, f"queue position {i + 1}")
             item.setData(0, Qt.ItemDataRole.UserRole, i)
             self._tree.addTopLevelItem(item)
+
+        for req in saved:
+            item = self._make_item("saved", req, "saved from last time, not in the queue")
+            for col in range(len(COLS)):
+                item.setForeground(col, QBrush(QColor(COLORS['fg_secondary'])))
+            item.setData(0, Qt.ItemDataRole.UserRole, SAVED_ROW)
+            self._tree.addTopLevelItem(item)
+        self._saved_bar.setVisible(bool(saved))
+        self._saved_lbl.setText(
+            f"<span style='color:{COLORS['warning']}'>●</span> {len(saved)} video{'s' if len(saved) != 1 else ''} "
+            "saved from last time, not in the queue")
 
         n = len(queued)
         if running:
@@ -243,14 +277,15 @@ class QueueDialog(QDialog):
         # A running row can't be reordered or dropped — cancel it from its
         # pod's line or the tab that owns it.
         pending = index is not None and index >= 0
-        last = self._tree.topLevelItemCount() - self._running_rows() - 1
+        last = self._tree.topLevelItemCount() - self._other_rows() - 1
         self._remove_btn.setEnabled(pending)
         self._up_btn.setEnabled(pending and index > 0)
         self._down_btn.setEnabled(pending and index < last)
         self._next_btn.setEnabled(pending and index > 0)
 
-    def _running_rows(self) -> int:
-        return sum(self._tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole) == RUNNING_ROW
+    def _other_rows(self) -> int:
+        """Rows that aren't waiting in the queue."""
+        return sum(self._tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole) < 0
                    for i in range(self._tree.topLevelItemCount()))
 
     def _emit_remove(self):

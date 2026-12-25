@@ -120,3 +120,5 @@ File Rename Mover/Filemove_templates.json
 **/api_keys*.json.bak
 **/*_config*.json.bak
 **/scenes*.json.bak
+# Video Creator Multi: the saved queue (contains prompts), its journal and damaged copies
+**/video_creator_queue*

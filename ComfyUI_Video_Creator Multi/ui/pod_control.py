@@ -345,26 +345,28 @@ class PodControl(QWidget):
         """Pods that fill a place: a ticked one that is staying."""
         return len([s for s in self._slots.values() if s.use and not (s.gone or s.stopping or s.stop_after)])
 
-    def check_on_launch(self):
+    def check_on_launch(self) -> bool | None:
         """The app has just opened: offer the pods that are up (this app's from
-        last time, or started elsewhere), and to start some."""
+        last time, or started elsewhere), and to start some. Whether the answer
+        led to a pod; None if there was nothing to ask."""
         if not runpod_api.have_key():
-            return
+            return None
         self._ours = read_session(self._base_dir() / SESSION_FILE)
         try:
             running = self._running()
         except runpod_api.RunPodError as e:
             self.log.emit(f"RunPod: couldn't list pods ({e})")
-            return
+            return None
         up = {p.get("id") for p in running}
         self._ours = {pid: left for pid, left in self._ours.items() if pid in up}
         self._save_session()
         if running and not self._ours and not self._config.is_runpod():
             names = ", ".join(p.get("name") or p.get("id", "?") for p in running)
             self.log.emit(f"RunPod: {names} running (started outside the app). In Local mode, so not used")
-            return
+            return None
         if running or self._config.get("runpod_auto_prompt", True):
-            self._choose_or_say(running, "Start RunPod pods for this session?")
+            return self._choose_or_say(running, "Start RunPod pods for this session?")
+        return None
 
     def launch_for_runs(self):
         """Runs are waiting and no pod is connected. Pods that are up are
@@ -390,9 +392,11 @@ class PodControl(QWidget):
         else:
             self._choose_or_say(running)
 
-    def _choose_or_say(self, running: list[dict], question: str = ""):
-        if not self._choose(running, question):
+    def _choose_or_say(self, running: list[dict], question: str = "") -> bool:
+        chosen = self._choose(running, question)
+        if not chosen:
             self.launch_ended.emit("stopped")
+        return chosen
 
     def _running(self) -> list[dict]:
         """Pods on the account that are up and not connected, this app's first.
