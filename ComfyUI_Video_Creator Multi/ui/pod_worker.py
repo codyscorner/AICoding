@@ -73,14 +73,19 @@ class PodStopWorker(QThread):
 
 class PodListWorker(QThread):
     """Fetches the account's pods and balance: for the ordering list in
-    Settings, and once a minute for the pod rows."""
+    Settings, and once a minute for the pod rows. `live`: the ids whose uptime
+    and GPU are wanted too, one more request each."""
 
     done = pyqtSignal(list, str)       # pods, error
     balance = pyqtSignal(dict, str)    # account_balance() result, error
 
+    def __init__(self, live: set[str] | None = None):
+        super().__init__()
+        self._live = set(live or ())
+
     def run(self):
         try:
-            self.done.emit(runpod_api.list_pods(), "")
+            self.done.emit(runpod_api.live_pods(only=self._live), "")
         except runpod_api.RunPodError as e:
             self.done.emit([], str(e))
         except Exception as e:  # noqa: BLE001

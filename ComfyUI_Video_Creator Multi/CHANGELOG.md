@@ -1,7 +1,18 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.2.1
+First run on real pods (2026-12-24, an H100 and an A100), which showed what the pretend pods had hidden. With these fixes five short videos came out right, rendered on both pods at once, and unticking and ticking a busy pod worked.
+- **Fix: the spend limits never worked, and spend stayed at $0.00.** RunPod's list of pods leaves out how long each pod has been up and whether it has a GPU, even for one that has run for hours; only a request for a single pod has them. The app now asks for each running pod on its own (`runpod_api.live_pods`), so the limit per pod, the total limit and the spend on screen are real
+- **Fix: pods that were already running never got any work.** Without those details they counted as still booting, and were let go after a minute
+- **Fix: a pod that lost its GPU went unnoticed**, for the same reason
+- A pod that was over its limit before it was picked is held back at once, instead of maybe getting one video first
+- What a pod cost before this session never counts towards the total limit, also when RunPod is slow to report it
+- The progress text in a pod's line was cut off during "Saving video…". The time now comes first, the text gets more room, and it is shortened with … if it still doesn't fit
+- The pods dialog can't be made too narrow for its table any more
+- Tests: the pretend RunPod now leaves the same details out of its list as the real one
+
 ### v0.2.0
-One queue on several pods at once. Tested against pretend pods; not yet run on real ones.
+One queue on several pods at once. Tested against pretend pods only.
 - **Several pods share one queue.** Each pod takes the next run as soon as it is free, so faster pods do more. Work starts on the first pod that is ready, without waiting for the others
 - **Max servers**, in the header and in the pods dialog. That many pods are started at the same time, in your pod order. If you ask for 4 and 2 are available, it runs on the 2. **Add Pods** looks for more later
 - **A line per pod** under the header: checkbox, card, what it is doing, the video, progress, cost, **Cancel** and **Stop**

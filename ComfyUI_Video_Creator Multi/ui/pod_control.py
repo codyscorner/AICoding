@@ -260,7 +260,8 @@ class PodControl(QWidget):
         url = url or runpod_api.proxy_url(pod_id)
         slot = PodSlot(pod_id, url, record.get("name") or pod_id, owned, record=record,
                        gpu_ok=answers or runpod_api.gpu_state(record) == "ok")
-        slot.base_spend = slot.spend             # spent before this session had it
+        # Spent before this session had it. A record without its uptime can't tell.
+        slot.base_spend = slot.spend if answers or record.get("runtime") else None
         # Kept in the order from Settings, so the best pod is offered work first.
         order = list(self._config.get("runpod_pod_order", []) or [])
         self._slots = {s.id: s for s in sorted(
@@ -272,6 +273,7 @@ class PodControl(QWidget):
         self._config.set("mode", "runpod")
         self._point_config_at_a_pod()
         self._config.save()
+        self._check_limits()                     # it may be past its limit already
         self.joined.emit(pod_id, answers)
         self._refresh()
         self.servers_changed.emit()
@@ -370,7 +372,7 @@ class PodControl(QWidget):
         """Pods on the account that are up and not connected, this app's first.
         One that is still booting counts: it is on its way."""
         just_stopped = {pid for pid, at in self._stopped.items() if time.time() - at < STOP_SETTLE}
-        pods = [p for p in runpod_api.list_pods()
+        pods = [p for p in runpod_api.live_pods()
                 if runpod_api.gpu_state(p) in ("ok", "pending")
                 and p.get("id") not in self._slots and p.get("id") not in just_stopped]
         return sorted(pods, key=lambda p: p.get("id") not in self._ours)
@@ -754,7 +756,7 @@ class PodControl(QWidget):
             return
         self._poll_started = time.time()
         self._poll_again = False
-        self._poller = PodListWorker()
+        self._poller = PodListWorker(set(self._slots))
         self._poller.done.connect(self._on_polled)
         self._poller.balance.connect(self._on_balance)
         self._poller.finished.connect(self._poll_finished)
@@ -783,6 +785,8 @@ class PodControl(QWidget):
             state = runpod_api.gpu_state(pod)
             if state == "ok":
                 slot.record = pod
+                if slot.base_spend is None:
+                    slot.base_spend = slot.spend
                 if not slot.gpu_ok:
                     slot.gpu_ok = True
                     self.servers_changed.emit()
@@ -807,7 +811,8 @@ class PodControl(QWidget):
                 slot.idle_deadline = 0.0
                 if slot.use and slot.run is None and not self._work_coming():
                     self._stop(slot, "idle")
-        if any(not s.gpu_ok for s in self._slots.values()) and now - self._poll_started > 5:
+        every = max(5, (len(self._slots) + 1) * 60 / runpod_api.CHECKS_PER_MINUTE)
+        if any(not s.gpu_ok for s in self._slots.values()) and now - self._poll_started > every:
             self._poll()
         self.strip.show_pods(self.slots)
 

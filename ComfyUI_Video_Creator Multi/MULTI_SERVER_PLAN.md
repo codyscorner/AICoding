@@ -8,8 +8,9 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 
 - [x] **Step 1 — own identity**: name, EXE, install folder, taskbar ID, folder on the pod volume
 - [x] **Step 2 — safe to run in parallel**: name collisions, same-named images, dead pods
-- [x] **Step 3 — several pods, one queue**, with a line per pod on screen (v0.2.0, tested on pretend pods)
-- [ ] **Live test with two real pods** (costs money: agree on it with the user first)
+- [x] **Step 3 — several pods, one queue**, with a line per pod on screen (v0.2.0)
+- [x] **Live test with two real pods** (v0.2.1, 2026-12-24): both rendering at once, the shared queue, the checkbox.
+      Not tried on real pods yet: starting and stopping them from this app, and a limit being reached
 - [ ] **Step 4 — a queue that survives a restart (SQLite)**
 - [ ] Own icon (it still has Video Creator's), first EXE build
 
@@ -40,6 +41,16 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 - A pod with two failed runs in a row waits until another pod has shown whether the runs work (`_in_doubt`); if they do,
   it is unticked and its failed runs go back in the queue (`_drop_bad_pods`).
 - `bring_up` stops a pod again whatever goes wrong after its start, so a failed start can't go on billing.
+
+## What the live test showed
+
+- `GET /pods` (the list) has `runtime: null` for every pod, also one that has been up for hours. Uptime and the attached
+  GPU only come from `GET /pods/{id}`. Use `runpod_api.live_pods` for anything about spend or the GPU.
+- The H100 NVL needed 2.6 s a step and the A100 SXM 10.4 s, on the same MiniMax H3 test videos (640x640 and 864x480, 3 s). At $3.19 and
+  $2.19 an hour the A100 cost about twice as much per video: a lower price per hour isn't a lower price per video.
+- "Delete after download" removes the video that was downloaded, but Video Combine also leaves a silent copy and a
+  picture of the first frame on the volume. **Clean up pod folders** removes those. Each run has its own folder, so the app
+  could clear the whole folder after the download (not done yet).
 
 ## Step 4 — saved queue
 

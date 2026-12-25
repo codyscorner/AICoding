@@ -55,7 +55,8 @@ class FakeRunPod:
 
     # What runpod_api would ask the real one
     def list_pods(self, key=None):
-        return list(self.pods.values())
+        # As the real one: no uptime and no GPU in the list, however long a pod has been up.
+        return [{**p, "runtime": None} for p in self.pods.values()]
 
     def get_pod(self, i, key=None, session=None):
         return self.pods[i]
@@ -603,10 +604,44 @@ class Launch(Window):
         self.queue(4)
         self.wait_videos(4)
         self.assertEqual(self.label, "Use 1 Running, Start Up to 2 More")
+        table = self.dialogs[0]._table
+        shown = {table.item(r, 0).text(): [table.item(r, c).text() for c in range(2, table.columnCount())] for r in range(2)}
+        self.assertEqual(shown["Pod A"], ["1h 00m", "$1.00", "$1.00", "started elsewhere"])
         self.assertEqual(sorted(self.rp.started), ["c", "d"], "b was left alone, not used and not started")
         self.assertEqual((self.slot("a").owned, self.slot("c").owned), (False, True))
         self.assertAlmostEqual(self.slot("a").session_spend, 0, places=2, msg="spent before it joined")
         self.assertEqual(self.cfg.get("runpod_max_servers"), 3)
+
+    def test_no_details_at_first_is_not_no_gpu_and_not_no_spend(self):
+        self.rp.up("a", uptime=9 * 3600)
+        silent = [True]
+
+        def get_pod(i, key=None, session=None):
+            if silent[0]:
+                raise runpod_api.Unavailable("no answer")
+            return self.rp.pods[i]
+
+        self.cfg.set("runpod_total_limit", 5.0)
+        self.on_pods = self.pick({"a"}, 1)
+        with mock.patch.object(runpod_api, "get_pod", get_pod):
+            self.queue(1)
+            self.spin(lambda: "a" in self.win._pod._slots, "connected")
+            self.settle()
+            self.assertEqual((self.win._hold, self.videos()), ("watch", []))
+            silent[0] = False
+            self.wait_videos(1)
+        self.assertAlmostEqual(self.win._pod.session_spend, 0, places=2, msg="the $9 from before isn't this session's")
+        self.assertEqual(self.rp.stopped, [])
+
+    def test_details_are_asked_for_connected_pods_only(self):
+        self.rp.up("a"), self.rp.up("b")
+        self.on_pods = self.pick({"a"}, 1)
+        self.queue(1)
+        self.wait_videos(1)
+        asked = []
+        with mock.patch.object(runpod_api, "get_pod", lambda i, *_a, **_k: asked.append(i) or self.rp.pods[i]):
+            self.spin(lambda: len(asked) >= 3, "a few rounds")
+        self.assertEqual(set(asked), {"a"})
 
     def test_declining_holds_the_queue(self):
         self.rp.up("a")
@@ -823,6 +858,31 @@ class NeverLeftBilling(Window):
 
 
 class Pieces(unittest.TestCase):
+    def test_live_details_come_from_each_running_pod(self):
+        listed = [{"id": i, "status": s, "cost": 2.0, "gpu": {"id": A100, "count": 1}, "runtime": None}
+                  for i, s in (("a", "RUNNING"), ("b", "RUNNING"), ("c", "EXITED"), ("d", "RUNNING"))]
+        asked = []
+
+        def get_pod(i, key=None, session=None):
+            asked.append(i)
+            if i == "b":
+                raise runpod_api.Unavailable("429")
+            return {**next(p for p in listed if p["id"] == i), "runtime": {"uptime": 3600, "gpus": [{"util": 0}]}}
+
+        with mock.patch.object(runpod_api, "list_pods", lambda key=None: [dict(p) for p in listed]), \
+                mock.patch.object(runpod_api, "get_pod", get_pod):
+            pods = runpod_api.live_pods()
+            self.assertEqual(sorted(asked), ["a", "b", "d"])
+            self.assertEqual([p["id"] for p in pods], ["a", "b", "c", "d"])
+            self.assertEqual([runpod_api.gpu_state(p) for p in pods], ["ok", "pending", "off", "ok"])
+            self.assertEqual([runpod_api.limit_state(p, 1.5) for p in pods], ["over", "ok", "ok", "over"])
+            asked.clear()
+            runpod_api.live_pods(only={"d"})
+            self.assertEqual(asked, ["d"])
+            asked.clear()
+            runpod_api.live_pods(only=set())
+            self.assertEqual(asked, [])
+
     def test_progress_only_moves_forward(self):
         now = [0.0]
         p = RunProgress(clock=lambda: now[0])

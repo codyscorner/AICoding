@@ -94,7 +94,7 @@ class PodSlot:
     owned: bool                         # this app started it, so limits may stop it
     use: bool = True                    # its checkbox: does it take runs?
     record: dict = field(default_factory=dict)      # what RunPod last said about it
-    base_spend: float = 0.0             # already spent when it joined
+    base_spend: float | None = 0.0      # already spent when it joined; None = not known yet
     joined_at: float = field(default_factory=time.time)
     run: tuple[str, RunProgress] | None = None      # (what it is rendering, how far)
     gpu_ok: bool = True                 # False until a pod picked while booting reports its GPU
@@ -120,7 +120,7 @@ class PodSlot:
 
     @property
     def session_spend(self) -> float:
-        return max(0.0, self.spend - self.base_spend)
+        return 0.0 if self.base_spend is None else max(0.0, self.spend - self.base_spend)
 
 
 def card_name(pod: dict) -> str:

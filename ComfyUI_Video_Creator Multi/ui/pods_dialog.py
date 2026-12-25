@@ -183,7 +183,7 @@ class PodsDialog(QDialog):
         skip.clicked.connect(self.reject)
         btns.addWidget(skip)
         lay.addLayout(btns)
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(max(560, lay.minimumSize().width()))
         self._update()
 
     @property

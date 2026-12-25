@@ -1,13 +1,14 @@
 # ComfyUI Video Creator Multi
 
-Version: 0.2.0
+Version: 0.2.1
 
-**In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, tested against pretend pods; it has not been run on real ones yet. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
+**In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, and it was first run on two real ones for v0.2.1. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
 
 It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\ComfyUI Video Creator Multi`), its own settings file and its own `VideoCreatorMulti/` folder on the pod volume, so it can be used next to Video Creator.
 
 ### Recent changes
 
+- **v0.2.1** — first run on real pods. Spend limits now work (spend always read $0.00), pods that were already running now get work, and a pod that lost its GPU is noticed
 - **v0.2.0** — several pods share one queue: Max servers, a line per pod with a checkbox (use it or not), Cancel and Stop, a total spend limit, idle stop per pod. A failed start can no longer leave a pod billing
 - **v0.1.0** — own identity; run names that never collide on shared storage; same-named images kept apart; a pod that dies or restarts mid-render gives its run back to the queue instead of hanging. Details in [CHANGELOG.md](CHANGELOG.md)
 

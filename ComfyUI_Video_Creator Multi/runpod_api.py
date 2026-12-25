@@ -21,6 +21,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 import requests
@@ -297,7 +298,9 @@ def balance_summary(info: dict) -> str:
 
 
 def list_pods(key: str | None = None) -> list[dict]:
-    """Every pod on the account, stopped ones included."""
+    """Every pod on the account, stopped ones included. WITHOUT uptime or an
+    attached GPU: `runtime` is null in RunPod's list, even for a pod that has
+    been up for hours (seen 2026-12-24). See live_pods."""
     s = _session(key)
     try:
         r = s.get(f"{API_BASE}/pods", timeout=HTTP_TIMEOUT)
@@ -311,6 +314,28 @@ def list_pods(key: str | None = None) -> list[dict]:
         return r.json().get("pods", [])
     except ValueError as e:
         raise Fatal(f"RunPod returned something that isn't JSON: {e}") from e
+
+
+def live_pods(key: str | None = None, only: set[str] | None = None) -> list[dict]:
+    """list_pods, with the uptime and GPU of the running ones (of ``only``, or
+    all): each is asked for on its own, as only that answer has them. A pod that
+    gives no answer keeps its list record, which gpu_state reads as "pending"
+    (nothing known), not as a pod without a GPU or without any spend."""
+    pods = list_pods(key)
+    ask = [n for n, p in enumerate(pods)
+           if p.get("status") == "RUNNING" and (only is None or p.get("id") in only)]
+
+    def details(n: int) -> dict:
+        try:
+            return get_pod(pods[n]["id"], key)
+        except (RunPodError, ValueError):
+            return pods[n]
+
+    if ask:
+        with ThreadPoolExecutor(max_workers=min(8, len(ask))) as pool:
+            for n, pod in zip(ask, pool.map(details, ask)):
+                pods[n] = pod
+    return pods
 
 
 def get_pod(pod_id: str, key: str | None = None, session: requests.Session | None = None) -> dict:
@@ -423,8 +448,7 @@ def uptime_seconds(pod: dict) -> int:
 
 
 def hourly_cost(pod: dict) -> float:
-    """USD/hour. Reads 0.0 for a stopped pod — RunPod zeroes it rather than
-    reporting what the pod would cost if it were running."""
+    """USD/hour while it runs. A stopped pod may report its rate or 0."""
     try:
         return float(pod.get("cost") or 0.0)
     except (TypeError, ValueError):
@@ -932,7 +956,7 @@ def wake_first_available(pod_ids: list[str],
     log = log or (lambda _m: None)
     session = _session(key)
 
-    all_pods = list_pods(key)
+    all_pods = live_pods(key)
     pods = {p.get("id"): p for p in all_pods}
 
     # The saved pod order is followed exactly; GPU priority only places pods
@@ -1031,7 +1055,7 @@ def _main(argv: list[str]) -> int:
             if info["spend_limit"]:
                 print(f"console spend limit: ${info['spend_limit']:.2f}")
         elif cmd == "list":
-            for p in list_pods():
+            for p in live_pods():
                 flag = "healthy" if is_healthy(p) else ""
                 print(f"{p.get('id','?'):16} {describe(p)}  {flag}")
         elif cmd == "status" and args:

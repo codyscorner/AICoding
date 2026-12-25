@@ -38,8 +38,8 @@ class _Row:
         self.bar = QProgressBar()
         self.bar.setFixedSize(130, 16)
         self.bar.setTextVisible(True)
-        self.time = QLabel("")
-        self.time.setFixedWidth(170)
+        self.time = ElidedLabel("")
+        self.time.setMinimumWidth(170)
         self.spend = QLabel("")
         self.spend.setFixedWidth(118)
         self.spend.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -74,7 +74,10 @@ class _Row:
         if self.video.fullText() != label:
             self.video.setFullText(label)
         self.bar.setVisible(progress is not None)
-        self.time.setText(progress.text() if progress is not None else "")
+        # The time first: on a narrow window the end of the step is what is cut.
+        now = f"{progress.elapsed()}  ·  {progress.label}" if progress is not None else ""
+        if self.time.fullText() != now:
+            self.time.setFullText(now)
         if progress is not None:
             draw_bar(self.bar, progress.fraction)
         self.spend.setText(f"${s.spend:.2f}  ·  {runpod_api.format_duration(runpod_api.uptime_seconds(s.record))}")
@@ -143,6 +146,7 @@ class PodStrip(QWidget):
             grid.setVerticalSpacing(SPACING)
             grid.setColumnStretch(1, 2)
             grid.setColumnStretch(3, 3)
+            grid.setColumnStretch(5, 2)
             self._rows = {s.id: _Row(self, grid, i, s) for i, s in enumerate(slots)}
             for i in range(len(slots)):
                 grid.setRowMinimumHeight(i, ROW_H)
