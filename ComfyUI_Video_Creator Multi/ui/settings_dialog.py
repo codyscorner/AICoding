@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
 
 from config import ConfigManager
 from file_ops import browse_start
+from ui.pods_dialog import MAX_SERVERS
 from ui.styles import COLORS
 from ui.widgets import FilterComboBox, NoScrollComboBox
 from workflow_tools import list_workflows
@@ -308,7 +309,7 @@ class SettingsDialog(QDialog):
         self._pod_list.setFixedHeight(196)
         self._pod_list.setToolTip("The real chain order: pods are tried top to bottom.\n"
                                   "▲▼ moves a pod anywhere in the list.\n"
-                                  "Several are started at once, up to Max servers in the main window.\n"
+                                  "Several are started at once, up to Max servers.\n"
                                   "Existing pods only — never created or terminated.\n"
                                   "Double-click a pod to point the RunPod URL at it.")
         self._pod_list.itemDoubleClicked.connect(self._use_pod)
@@ -357,7 +358,18 @@ class SettingsDialog(QDialog):
         pl.addLayout(limit_row)
 
         idle_row = QHBoxLayout()
-        idle_row.addWidget(self._label("Idle stop:"))
+        idle_row.addWidget(self._label("Max servers:"))
+        self._max_servers = QSpinBox()
+        self._max_servers.setRange(1, MAX_SERVERS)
+        self._max_servers.setValue(int(config.get("runpod_max_servers", 2) or 1))
+        self._max_servers.setToolTip(
+            "How many pods to use at once, each time the app opens. If fewer are available\n"
+            "it runs on the ones it gets. For one session, change it in the main window or in\n"
+            "the window that offers to start the pods: that doesn't change this number.")
+        idle_row.addWidget(self._max_servers)
+        idle_row.addWidget(QLabel("when the app opens"))
+        idle_row.addSpacing(18)
+        idle_row.addWidget(QLabel("Idle stop:"))
         self._idle_stop = QSpinBox()
         self._idle_stop.setRange(0, 600)
         self._idle_stop.setSingleStep(10)
@@ -370,7 +382,7 @@ class SettingsDialog(QDialog):
             "A new run cancels the countdown. Unticked pods are never stopped. "
             "Only works while the app is running.")
         idle_row.addWidget(self._idle_stop)
-        idle_row.addWidget(QLabel("after a pod runs out of work — 0 = off"))
+        idle_row.addWidget(QLabel("without work — 0 = off"))
         idle_row.addStretch()
         pl.addLayout(idle_row)
 
@@ -1182,6 +1194,7 @@ class SettingsDialog(QDialog):
         c.set("runpod_pod_order", self._current_pod_order())
         c.set("runpod_spend_limit", float(self._spend_limit.value()))
         c.set("runpod_total_limit", float(self._total_limit.value()))
+        c.set("runpod_max_servers", int(self._max_servers.value()))
         c.set("runpod_idle_stop_min", int(round(self._idle_stop.value() / 10) * 10))
         c.set("runpod_auto_prompt", bool(self._pod_prompt.isChecked()))
         c.set("runpod_auto_stop_on_exit", bool(self._pod_autostop.isChecked()))

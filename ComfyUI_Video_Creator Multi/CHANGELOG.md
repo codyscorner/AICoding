@@ -1,5 +1,8 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.2.2
+- **Settings → RunPod → Max servers** is the number of pods the app opens with every time. The number in the main window, or in the window that offers to start the pods, now counts for that session only; it used to replace the saved one, so using 6 once made it 6 from then on. A new number in Settings also counts right away
+
 ### v0.2.1
 First run on real pods (2026-12-24, an H100 and an A100), which showed what the pretend pods had hidden. With these fixes five short videos came out right, rendered on both pods at once, and unticking and ticking a busy pod worked.
 - **Fix: the spend limits never worked, and spend stayed at $0.00.** RunPod's list of pods leaves out how long each pod has been up and whether it has a GPU, even for one that has run for hours; only a request for a single pod has them. The app now asks for each running pod on its own (`runpod_api.live_pods`), so the limit per pod, the total limit and the spend on screen are real

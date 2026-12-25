@@ -16,6 +16,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import llm_providers
 import model_sync
 import run_worker
 import runpod_api
@@ -24,6 +25,7 @@ import ui.pod_control as pc
 from config import ConfigManager
 from fleet import PodSlot, RunProgress, pod_state, read_session, write_session
 from run_worker import RunRequest
+from ui.settings_dialog import SettingsDialog
 from test_run_safety import APP, WORKFLOW, Case
 
 A100, RTX = "NVIDIA A100-SXM4-80GB", "NVIDIA RTX 6000 Ada"
@@ -106,6 +108,7 @@ class Window(Case):
                 (runpod_api, "gpu_availability", lambda key=None: {}), (runpod_api, "proxy_url", self.rp.url),
                 (runpod_api, "pod_id_from_url", self.rp.id_of),
                 (runpod_api, "account_balance", lambda key=None: {"balance": 100.0, "spend_per_hr": 2.0}),
+                (llm_providers, "_key_file", lambda: self.tmp / "api_keys.json"),     # Settings writes it
                 (runpod_api, "RUNNING_INTERVAL", 0.02), (runpod_api, "CHECKS_PER_MINUTE", 1e6),
                 (runpod_api, "STOP_RETRY", 0.02), (runpod_api, "COMFY_INTERVAL", 0.05),
                 (runpod_api, "EXITED_GRACE", 0.1), (run_worker, "PROXY_LAG", 0), (mw, "WATCH_MS", 100), (pc, "POLL_MS", 100),
@@ -214,7 +217,7 @@ class Window(Case):
 
 class Queue(Window):
     def test_wants_four_gets_two_and_runs_on_both(self):
-        self.cfg.set("runpod_max_servers", 4)
+        self.win._pod._max_spin.setValue(4)
         self.rp.busy = {"b"}
         for c in self.rp.comfy.values():
             c.render_time = 0.3
@@ -222,6 +225,28 @@ class Queue(Window):
         self.wait_videos(4)
         self.assertEqual((self.done("a"), self.done("b"), self.done("c")), (2, 0, 2))
         self.assertEqual(self.popups, [])
+
+    def test_max_servers_opens_at_the_default_and_changes_for_this_session_only(self):
+        saved = lambda: json.loads(self.cfg.config_path.read_text(encoding="utf-8"))["runpod_max_servers"]
+        spin = self.win._pod._max_spin
+        spin.setValue(3)
+        self.queue(3)
+        self.wait_videos(3)
+        self.assertEqual((sorted(self.rp.started), saved()), (["a", "b", "c"], 2))
+        dlg = SettingsDialog(self.cfg, self.win)
+        self.addCleanup(dlg.deleteLater)
+        self.assertEqual(dlg._max_servers.value(), 2, "Settings shows the default, not today's number")
+        with mock.patch.object(mw, "SettingsDialog", lambda *_a: dlg), \
+                mock.patch.object(dlg, "exec", lambda: dlg._save() or SettingsDialog.DialogCode.Accepted):
+            mw.SettingsDialog.DialogCode = SettingsDialog.DialogCode
+            self.win._open_settings()
+            self.assertEqual(spin.value(), 3, "saving other settings leaves today's number alone")
+            dlg._max_servers.setValue(4)
+            self.win._open_settings()
+        self.assertEqual((spin.value(), saved()), (4, 4), "a new default counts at once")
+        again = pc.PodControl(ConfigManager(self.cfg.config_path), lambda: False)
+        self.addCleanup(again.deleteLater)
+        self.assertEqual(again.max_servers, 4)
 
     def test_never_more_pods_than_asked_for(self):
         self.queue(6)
@@ -315,7 +340,7 @@ class Queue(Window):
         self.assertIn("Pod B", self.win._queued_duplicate(second))
 
     def test_one_server_works_as_before(self):
-        self.cfg.set("runpod_max_servers", 1)
+        self.win._pod._max_spin.setValue(1)
         self.queue(3)
         self.wait_videos(3)
         self.assertEqual(self.rp.started, ["a"])
@@ -401,7 +426,7 @@ class Trouble(Window):
         self.spin(lambda: "b" not in self.win._pod._slots, "its line goes away")
 
     def test_when_all_pods_die_others_are_started(self):
-        self.cfg.set("runpod_max_servers", 1)
+        self.win._pod._max_spin.setValue(1)
         self.rp.comfy["a"].render_time = 60
         self.queue(2)
         self.spin(lambda: self.done("a") == 1, "rendering")
@@ -411,7 +436,7 @@ class Trouble(Window):
         self.assertEqual(self.rp.started, ["a", "a", "b"])
 
     def test_a_restarted_comfyui_carries_on(self):
-        self.cfg.set("runpod_max_servers", 1)
+        self.win._pod._max_spin.setValue(1)
         self.rp.comfy["a"].mode = "render"
         self.queue(2)
         self.spin(lambda: self.rp.comfy["a"].prompts, "rendering")
@@ -489,7 +514,7 @@ class Stopping(Window):
         self.assertEqual((self.rp.stopped, self.done("b")), (["b"], 1))
 
     def test_stopping_the_last_pod_does_not_start_another(self):
-        self.cfg.set("runpod_max_servers", 1)
+        self.win._pod._max_spin.setValue(1)
         self.rp.comfy["a"].render_time = 60
         self.queue(2)
         self.spin(lambda: self.done("a") == 1, "rendering")
@@ -543,7 +568,7 @@ class Limits(Window):
         self.assertEqual((self.done("b"), self.rp.stopped), (1, ["b"]))
 
     def test_total_limit_stops_all_but_the_unticked_and_blocks_create(self):
-        self.cfg.set("runpod_max_servers", 3)
+        self.win._pod._max_spin.setValue(3)
         self.cfg.set("runpod_total_limit", 10.0)
         self.queue(3)
         self.wait_videos(3)
@@ -569,7 +594,7 @@ class Limits(Window):
         self.assertLess(self.win._pod.session_spend, 1)
 
     def test_pods_dying_past_the_total_limit_are_not_replaced(self):
-        self.cfg.set("runpod_max_servers", 1)
+        self.win._pod._max_spin.setValue(1)
         self.cfg.set("runpod_total_limit", 3.0)
         self.rp.comfy["a"].render_time = 60
         self.queue(2)
@@ -610,7 +635,7 @@ class Launch(Window):
         self.assertEqual(sorted(self.rp.started), ["c", "d"], "b was left alone, not used and not started")
         self.assertEqual((self.slot("a").owned, self.slot("c").owned), (False, True))
         self.assertAlmostEqual(self.slot("a").session_spend, 0, places=2, msg="spent before it joined")
-        self.assertEqual(self.cfg.get("runpod_max_servers"), 3)
+        self.assertEqual((self.win._pod.max_servers, self.cfg.get("runpod_max_servers")), (3, 2), "3 this time, 2 by default")
 
     def test_no_details_at_first_is_not_no_gpu_and_not_no_spend(self):
         self.rp.up("a", uptime=9 * 3600)

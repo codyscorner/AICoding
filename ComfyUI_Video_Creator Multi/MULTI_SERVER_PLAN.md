@@ -16,7 +16,7 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 
 ## Step 3 — several pods, one queue
 
-- **Max servers** setting. Pods are started in the saved pod order until that many are up or the list runs out.
+- **Max servers**: the default is in Settings, the number in the header counts for one session (user request, 2026-12-24). Pods are started in the saved pod order until that many are up or the list runs out.
   If 4 are wanted and 2 are available, it runs on 2. **Add Pods** looks for more; doing that by itself is a possible later addition.
 - **One shared queue.** A pod that finishes takes the next run, so faster pods do more. Nothing is divided up in advance.
 - **A checkbox per pod: use it or not** (user request, 2026-12-24)

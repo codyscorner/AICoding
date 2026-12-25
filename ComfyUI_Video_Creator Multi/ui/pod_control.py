@@ -91,13 +91,16 @@ class PodControl(QWidget):
         lay.addWidget(self._spend_lbl)
         max_lbl = QLabel("Max servers:")
         lay.addWidget(max_lbl)
+        # Starts at the default from Settings each time. A change here is for
+        # this session only, so trying 6 once doesn't make it 6 every time.
         self._max_spin = QSpinBox()
         self._max_spin.setRange(1, MAX_SERVERS)
-        self._max_spin.setValue(self.max_servers)
+        self._max_default = self._saved_max()
+        self._max_spin.setValue(self._max_default)
         self._max_spin.setFixedWidth(62)
-        self._max_spin.valueChanged.connect(self._on_max_changed)
         lay.addWidget(self._max_spin)
         tip = ("The most pods to start for the queue. If fewer are available it runs on the ones it gets.\n"
+               "Counts until you close the app; what it opens with is set in Settings, under RunPod.\n"
                "Lowering this doesn't stop a pod that is already up: untick it or stop it in its line.")
         for w in (max_lbl, self._max_spin):
             w.setToolTip(tip)
@@ -237,6 +240,9 @@ class PodControl(QWidget):
         self._refresh()
 
     def settings_changed(self):
+        if self._saved_max() != self._max_default:       # a new default counts right away too
+            self._max_default = self._saved_max()
+            self._max_spin.setValue(self._max_default)
         self._check_limits()
         self._refresh()
         self.servers_changed.emit()
@@ -307,15 +313,14 @@ class PodControl(QWidget):
 
     @property
     def max_servers(self) -> int:
+        return self._max_spin.value()
+
+    def _saved_max(self) -> int:
         try:
             n = int(self._config.get("runpod_max_servers", 2) or 1)
         except (TypeError, ValueError):
             n = 2
         return min(max(n, 1), MAX_SERVERS)
-
-    def _on_max_changed(self, value: int):
-        self._config.set("runpod_max_servers", value)
-        self._config.save()
 
     def _in_use(self) -> int:
         """Pods that fill a place: a ticked one that is staying."""

@@ -1,6 +1,6 @@
 # ComfyUI Video Creator Multi
 
-Version: 0.2.1
+Version: 0.2.2
 
 **In development: ComfyUI Video Creator, running one queue on several RunPod pods at once.** It started as a copy of Video Creator v2.27.0. Several pods work as of v0.2.0, and it was first run on two real ones for v0.2.1. The plan and its status are in [MULTI_SERVER_PLAN.md](MULTI_SERVER_PLAN.md).
 
@@ -8,6 +8,7 @@ It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\Comf
 
 ### Recent changes
 
+- **v0.2.2** — a default for Max servers in Settings; the number in the window counts for that session only
 - **v0.2.1** — first run on real pods. Spend limits now work (spend always read $0.00), pods that were already running now get work, and a pod that lost its GPU is noticed
 - **v0.2.0** — several pods share one queue: Max servers, a line per pod with a checkbox (use it or not), Cancel and Stop, a total spend limit, idle stop per pod. A failed start can no longer leave a pod billing
 - **v0.1.0** — own identity; run names that never collide on shared storage; same-named images kept apart; a pod that dies or restarts mid-render gives its run back to the queue instead of hanging. Details in [CHANGELOG.md](CHANGELOG.md)
@@ -16,7 +17,7 @@ It is a separate app: its own EXE, its own install folder (`P:\Apps\AICoded\Comf
 
 ### Several pods at once
 
-1. Set **Max servers** in the header and press **Start Pods**, or just press **Create Video**: pods are started for you.
+1. Set how many pods you normally want in Settings → RunPod → **Max servers**. For one session, change the number in the header or in the window that opens at the start. Press **Start Pods**, or just press **Create Video**: pods are started for you.
 2. Each pod gets a line under the header. It takes the next run from the queue whenever it is free.
 3. **Need a pod for something else? Untick it.** It finishes its video, takes no more, and keeps running (and billing). Tick it to put it back to work.
 4. **Stop** ends one pod's billing. If it is rendering, choose *After This Video* or *Stop Now* (the video goes back in the queue).
@@ -103,7 +104,7 @@ pip install PyQt6 requests websocket-client pillow pyinstaller
 | `ffmpeg_path` | Optional explicit ffmpeg path |
 | `runpod_gpu_order` | GPU models in priority order. Decides where a pod that `runpod_pod_order` has never seen goes |
 | `runpod_pod_order` | Pod IDs in the order they are started and offered work (blank = whatever the account lists) |
-| `runpod_max_servers` | Most pods to start for the queue (default 2) |
+| `runpod_max_servers` | Most pods to start for the queue, each time the app opens (default 2) |
 | `runpod_auto_prompt` | Offer to start pods when the app launches |
 | `runpod_auto_stop_on_exit` | On quit, ask which connected pods to stop; off = never ask, and leave them running |
 | `runpod_spend_limit` | USD one pod may cost each time it is started (0 = off) |
