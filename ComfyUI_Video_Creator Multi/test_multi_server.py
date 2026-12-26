@@ -88,7 +88,7 @@ class FakeRunPod:
         return self.comfy[i].url
 
     def id_of(self, url):
-        return next((i for i, c in self.comfy.items() if c.url == url), "")
+        return next((i for i, c in self.comfy.items() if f"{url}/".startswith(f"{c.url}/")), "")
 
 
 class Window(Case):
@@ -126,6 +126,7 @@ class Window(Case):
         hook.start()
         self.addCleanup(hook.stop)
         self.addCleanup(lambda: self.assertEqual("".join(self.errors), ""))
+        runpod_api._passwords.clear()
         self.popups, self.boxes, self.dialogs = [], [], []
         self.answer = mw.QMessageBox.StandardButton.Yes
         self.on_box = lambda box: self.fail(f"unexpected question: {box.text()}")
@@ -994,6 +995,22 @@ class NeverLeftBilling(Window):
         with mock.patch.object(runpod_api, "start_pod", start), mock.patch.object(runpod_api, "COMFY_TIMEOUT", 0.3), \
                 mock.patch.object(runpod_api.wait_comfy, "__defaults__", (0.3, None, None)):
             self.assertEqual(self.start_two()[0], ["c"])
+
+    def test_a_pod_with_a_password_is_started_and_used(self):
+        """It used to count as "ComfyUI never answered" and was stopped again."""
+        self.rp.comfy["a"].password = "secret"
+        self.rp.pods["a"]["env"] = {"COMFYUI_PASSWORD": "secret"}
+        self.both_rendering(2)
+        self.finish_renders()
+        self.wait_videos(2)
+        self.assertEqual(self.rp.stopped, [])
+
+    def test_a_pod_whose_password_is_unknown_is_stopped_with_the_reason(self):
+        self.rp.comfy["a"].password = "secret"
+        with mock.patch.object(runpod_api.wait_comfy, "__defaults__", (0.3, None, None)):
+            ready, misses, _stuck = self.start_two()
+        self.assertEqual(sorted(ready), ["b", "c"])
+        self.assertTrue(any("asks for a password" in m for m in misses), misses)
 
     def test_stop_refused_at_first_is_tried_again_and_a_stuck_pod_is_reported(self):
         refused = []

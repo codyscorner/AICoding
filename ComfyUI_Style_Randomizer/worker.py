@@ -13,6 +13,8 @@ import requests
 from PIL import Image, ImageOps
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from runpod_api import comfy_get, comfy_headers, comfy_post
+
 PROMPT_SEPARATOR = "---- PROMPT START -----"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 OUTPUT_EXTS = IMAGE_EXTS | {".mp4", ".mov", ".avi", ".mkv", ".gif"}
@@ -556,7 +558,7 @@ class BatchStyleWorker(QThread):
         """Upload img_path (or `data` in its place) to the server's input folder."""
         if data is None:
             data = img_path.read_bytes()
-        resp = requests.post(
+        resp = comfy_post(
             f"{self._url}/upload/image",
             files={"image": (upload_name or img_path.name, data, "image/png")},
             data={"type": "input", "overwrite": "true"},
@@ -566,7 +568,7 @@ class BatchStyleWorker(QThread):
         return resp.json()["name"]
 
     def _queue_prompt(self, workflow: dict) -> str:
-        resp = requests.post(
+        resp = comfy_post(
             f"{self._url}/prompt",
             json={"prompt": workflow, "client_id": self._client_id},
             timeout=30,
@@ -587,7 +589,8 @@ class BatchStyleWorker(QThread):
             return self._poll_http(prompt_id)
         ws_url = self._url.replace("https://", "wss://").replace("http://", "ws://")
         try:
-            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self._client_id}", timeout=20)
+            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self._client_id}", timeout=20,
+                                             header=comfy_headers(self._url))
             ws.settimeout(5)
         except Exception as exc:  # noqa: BLE001
             self._log(f"  (live step progress unavailable: {type(exc).__name__} - polling instead)")
@@ -643,7 +646,7 @@ class BatchStyleWorker(QThread):
 
     def _history_finished(self, prompt_id: str) -> bool:
         """True once /history has the prompt; raises ComfyRunError if it failed."""
-        h = requests.get(f"{self._url}/history/{prompt_id}", timeout=10).json()
+        h = comfy_get(f"{self._url}/history/{prompt_id}", timeout=10).json()
         if prompt_id not in h:
             return False
         why = describe_history_error(h[prompt_id])
@@ -657,7 +660,7 @@ class BatchStyleWorker(QThread):
             time.sleep(3)
             elapsed += 3
             try:
-                q = requests.get(f"{self._url}/queue", timeout=10).json()
+                q = comfy_get(f"{self._url}/queue", timeout=10).json()
                 running = [item[1] for item in q.get("queue_running", [])]
                 pending = [item[1] for item in q.get("queue_pending", [])]
                 if prompt_id in running or prompt_id in pending:
@@ -672,7 +675,7 @@ class BatchStyleWorker(QThread):
                 self._log(f"  Waiting... ({elapsed // 60}m)")
 
     def _get_output(self, prompt_id: str, src_img: Path) -> Path:
-        h     = requests.get(f"{self._url}/history/{prompt_id}", timeout=15).json()
+        h     = comfy_get(f"{self._url}/history/{prompt_id}", timeout=15).json()
         entry = h.get(prompt_id, {})
 
         for node_out in entry.get("outputs", {}).values():
@@ -685,7 +688,7 @@ class BatchStyleWorker(QThread):
                         "subfolder": fi.get("subfolder", ""),
                         "type": fi.get("type", "output"),
                     }
-                    dl  = requests.get(f"{self._url}/view", params=params, timeout=120)
+                    dl  = comfy_get(f"{self._url}/view", params=params, timeout=120)
                     dl.raise_for_status()
                     ext  = Path(fi["filename"]).suffix or ".png"
                     dest = self._output_dir / f"{src_img.stem}{ext}"

@@ -23,6 +23,7 @@ from PyQt6.QtGui import QPixmap, QDragEnterEvent, QDropEvent
 import alerts
 import model_sync
 from config import ConfigManager, app_dir
+from runpod_api import comfy_get, comfy_post
 from ui.pod_control import PodControl
 from ui.settings_dialog import SettingsDialog
 from ui.styles import (
@@ -30,7 +31,7 @@ from ui.styles import (
     COLORS, POD_QSS,
 )
 
-VERSION = "3.3.4"
+VERSION = "3.3.5"
 
 # Next to the EXE, not Path(__file__): in a one-file build that is the temp
 # extraction folder, so settings, history and workflows vanished on exit.
@@ -479,12 +480,12 @@ class ComfyWorker(QThread):
 
     def run(self):
         try:
-            import requests, time
+            import time
 
             self.status.emit("Queuing prompt...")
             self.progress.emit(10)
 
-            resp = requests.post(
+            resp = comfy_post(
                 f"{self._url}/prompt",
                 json={"prompt": self._workflow, "client_id": self._client_id},
                 timeout=30,
@@ -502,7 +503,7 @@ class ComfyWorker(QThread):
                     raise RuntimeError(f"Timed out after {GENERATION_TIMEOUT_S // 60} minutes")
 
                 try:
-                    q = requests.get(f"{self._url}/queue", timeout=10).json()
+                    q = comfy_get(f"{self._url}/queue", timeout=10).json()
                     running = [item[1] for item in q.get("queue_running", [])]
                     pending = [item[1] for item in q.get("queue_pending", [])]
 
@@ -511,7 +512,7 @@ class ComfyWorker(QThread):
                         self.progress.emit(min(10 + elapsed, 85))
                         continue
 
-                    h = requests.get(f"{self._url}/history/{prompt_id}", timeout=10).json()
+                    h = comfy_get(f"{self._url}/history/{prompt_id}", timeout=10).json()
                     if prompt_id in h:
                         hist = h
                         break
@@ -544,7 +545,7 @@ class ComfyWorker(QThread):
                 "subfolder": img_info.get("subfolder", ""),
                 "type": img_info.get("type", "output"),
             }
-            img_resp = requests.get(f"{self._url}/view", params=params, timeout=60)
+            img_resp = comfy_get(f"{self._url}/view", params=params, timeout=60)
             img_resp.raise_for_status()
 
             self._output_dir.mkdir(parents=True, exist_ok=True)
@@ -559,9 +560,9 @@ class ComfyWorker(QThread):
             import traceback
             self.error.emit(f"{e}\n\n{traceback.format_exc()}")
 
-    def _upload_image(self, img_path: str, requests, filename: str) -> str:
+    def _upload_image(self, img_path: str, filename: str) -> str:
         with open(img_path, "rb") as f:
-            resp = requests.post(
+            resp = comfy_post(
                 f"{self._url}/upload/image",
                 files={"image": (filename, f, "image/png")},
                 data={"type": "input", "overwrite": "true"},
@@ -580,7 +581,7 @@ class EditorWorker(ComfyWorker):
 
     def run(self):
         try:
-            import requests, random, string
+            import random, string
             from PIL import Image as PILImage
 
             for f in UPLOAD_DIR.iterdir():
@@ -621,7 +622,7 @@ class EditorWorker(ComfyWorker):
                 px[0, 0] = ((r + 1) % 256, g, b)
                 img.save(str(upload_path))
 
-                uploaded_name = self._upload_image(str(upload_path), requests, upload_name)
+                uploaded_name = self._upload_image(str(upload_path), upload_name)
                 self._workflow[node_id]["inputs"]["image"] = uploaded_name
 
             super().run()

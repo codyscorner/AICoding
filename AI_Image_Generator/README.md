@@ -1,6 +1,6 @@
 # AI Image Studio
 
-**Version:** 3.3.4 | **Status:** Active | **Language:** Python
+**Version:** 3.3.5 | **Status:** Active | **Language:** Python
 
 A four-tab PyQt6 desktop application for AI image generation via ComfyUI (local or a RunPod pod the app starts and stops itself). Built mainly for multi-reference images: Scene Composer feeds up to four reference images to Flux.2 Dev for character-consistent scenes.
 

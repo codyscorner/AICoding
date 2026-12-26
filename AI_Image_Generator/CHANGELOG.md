@@ -1,5 +1,10 @@
 # Changelog — AI Image Studio
 
+## v3.3.5 — 2026-12-25
+- **Works with pods whose ComfyUI asks for a password** (RunPod's newer ComfyUI images; before, "401 Client Error: Unauthorized"). The app looks the pod's `COMFYUI_PASSWORD` up on RunPod with the API key it already has. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5**, for slow days of RunPod's storage
+- Tests: `test_pod_password.py`. Ported from Video Creator Multi v0.3.1 and v0.3.2
+
 ## v3.3.4 — 2026-12-04
 - **Finish / alert sound: played in-app, any key stops it.** Ported the Video Creator's `alerts.py` (Qt Multimedia). An .mp3 alert used to open the default media player, out of the app's reach; now it plays inside the app and any key press or mouse click in the app silences it (the key still does what it normally does).
 - **Model sync: no more pointless re-uploads after RunPod's merge timeout.** A CompleteMultipartUpload that ends in HTTP 524/504 gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (pod-side download) instead of being re-sent up to 6 times. Measured: a 21 GB model in 8 MB or 90 MB parts failed the join 130 s after the last byte both times; a 1.17 GB VAE joined in 17 s.

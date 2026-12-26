@@ -141,6 +141,11 @@ Every successful generation appends a row to `prompt_log.csv` in the output fold
 
 ## Changelog
 
+### v1.9.10
+- **Works with pods whose ComfyUI asks for a password** (RunPod's newer ComfyUI images; before, "401 Client Error: Unauthorized"). The app looks the pod's `COMFYUI_PASSWORD` up on RunPod with the API key it already has. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5**, for slow days of RunPod's storage
+- Tests: `test_pod_password.py`. Ported from Video Creator Multi v0.3.1 and v0.3.2
+
 ### v1.9.9
 - **The alert sound plays inside the app and any key stops it.** `alerts.py` is now the Video Creator's Qt Multimedia player: .mp3/.wav/.ogg/.flac/.m4a play in-process instead of via winsound (which could not be stopped) or the default media player (an .mp3 opened an outside player the app could never reach). While it plays, any key press or mouse click in the app silences it; the key or click still does its normal job
 - **Model sync no longer re-uploads files RunPod can't take.** RunPod's S3 joins a multipart upload's parts before it answers, and its proxy gives up after ~100 s (HTTP 524), throwing the half-joined file away. For a big file (measured: 21 GB, in 8 MB or 90 MB parts) that happens every time, so the old 6 retries re-sent the whole file for nothing. Now a 524/504 on the final step gets a 60 s check for a late landing, then the file is reported with how to put it on the pod directly (download it on the pod). Other upload errors keep the normal retries. Ported from AI Image Studio v3.3.4

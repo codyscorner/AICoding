@@ -1,5 +1,13 @@
 # Changelog — ComfyUI Video Creator Multi
 
+### v0.3.2
+- **A started pod gets 10 minutes to load ComfyUI, instead of 5.** On a slow day of RunPod's storage an H100 was stopped again as "never answered" while ComfyUI was still loading
+
+### v0.3.1
+- **Fix: "401 Client Error: Unauthorized" on a new pod.** RunPod's newer ComfyUI images (seen on 4.2.1) protect ComfyUI with the pod's `COMFYUI_PASSWORD`. When a pod asks for it, the app now looks it up on RunPod with the API key it already has, and sends it along. It is kept in memory only, never in the settings or a log, and only goes to the pod it belongs to. Pods without a password work as before
+- **Fix: such a pod would have been stopped again after 5 minutes** when the app started it, as "ComfyUI never answered"
+- If no working password can be found (for instance because it is a RunPod secret, whose value RunPod doesn't show), the message says what to look at
+
 ### v0.3.0
 - **The queue is saved.** Every video that isn't finished (being rendered, waiting, or in the model check) is kept in `video_creator_queue.db` next to the settings, written each time the queue changes. A crash, a power cut or closing the app no longer loses it
 - **When the app opens it asks** whether to add the unfinished videos to the queue, before it asks about pods. Nothing starts by itself. A video that was being rendered starts from the beginning. After **Not Now** they stay saved: the line under Create says how many there are, and **View Queue** lists them with **Add to Queue** and **Delete Saved**

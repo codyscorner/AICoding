@@ -16,6 +16,7 @@ No Qt in here on purpose — the whole chain is runnable from a terminal
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -67,7 +68,9 @@ RUNTIME_GRACE = 60
 
 # ComfyUI itself then has to scan models and import custom nodes, which is the
 # slow part and varies a lot with how many nodes a pod has.
-COMFY_TIMEOUT = 300
+# On a slow day of RunPod's storage 5 minutes weren't enough (2026-12-25), and the
+# pod was given back just before it was ready.
+COMFY_TIMEOUT = 600
 COMFY_INTERVAL = 5
 
 # Be polite to the ~60 req/min budget when walking several candidates.
@@ -184,10 +187,9 @@ def pod_id_from_url(url: str) -> str:
     Lets the app show spend for a pod someone started in the console, since the
     configured server URL is the only record that it is the one in use.
     """
-    url = (url or "").strip().rstrip("/")
-    if PROXY_HOST not in url:
+    host = (url or "").strip().split("//")[-1].split("/")[0]        # <id>-<port>.proxy.runpod.net
+    if not host.endswith(f".{PROXY_HOST}"):
         return ""
-    host = url.split("//")[-1].split("/")[0]        # <id>-<port>.proxy.runpod.net
     head = host.split(f".{PROXY_HOST}")[0]
     return head.rsplit("-", 1)[0] if "-" in head else ""
 
@@ -352,6 +354,70 @@ def get_pod(pod_id: str, key: str | None = None, session: requests.Session | Non
     if not r.ok:
         raise Unavailable(f"Couldn't read pod {pod_id}: {r.status_code} {_detail(r)}")
     return r.json()
+
+
+# ---------------------------------------------------------------------- #
+# ComfyUI's own password
+# ---------------------------------------------------------------------- #
+#
+# RunPod's newer ComfyUI images (seen on 4.2.1, 2026-12-25) refuse everything
+# with 401 unless the pod's COMFYUI_PASSWORD comes along. The pod's record has
+# that password, so the RunPod key is all the app needs. It is kept in memory
+# only: never in the settings, a log line or an error message.
+
+COMFY_PASSWORD_ENV = "COMFYUI_PASSWORD"
+PASSWORD_HELP = ("ComfyUI on this pod asks for a password, and the app couldn't get a working one from RunPod. "
+                 f"In the RunPod console, look at the pod's {COMFY_PASSWORD_ENV} environment variable: it has to "
+                 "be plain text, not a RunPod secret, and the pod has to be restarted after changing it.")
+
+_passwords: dict[str, str] = {}         # pod id -> what its ComfyUI accepts
+_password_lock = threading.Lock()
+
+
+def _look_up_password(pod_id: str, refused: str) -> str:
+    """The pod's password, or "" if there is none besides the ``refused`` one."""
+    with _password_lock:
+        known = _passwords.get(pod_id, "")
+        if known and known != refused:
+            return known                # another thread has just looked it up
+        try:
+            env = get_pod(pod_id).get("env")
+        except (RunPodError, ValueError):
+            return ""
+        found = str((env if isinstance(env, dict) else {}).get(COMFY_PASSWORD_ENV) or "")
+        if not found or found == refused or "{{" in found:      # {{ RUNPOD_SECRET_x }}: the value isn't shown
+            return ""
+        _passwords[pod_id] = found
+        return found
+
+
+def _password_header(password: str) -> dict[str, str]:
+    # Basic rather than Bearer: base64 is a valid header whatever the password contains.
+    return {"Authorization": "Basic " + base64.b64encode(f"comfyui:{password}".encode()).decode()} if password else {}
+
+
+def comfy_headers(url: str) -> dict[str, str]:
+    """What to send along to the ComfyUI at ``url``: its pod's password if one
+    is known to be needed, else nothing."""
+    return _password_header(_passwords.get(pod_id_from_url(url), ""))
+
+
+def comfy_request(method: str, url: str, **kw) -> requests.Response:
+    """``requests.request`` for a ComfyUI. If its pod asks for a password, that
+    is looked up on RunPod and the request is sent once more."""
+    pod_id = pod_id_from_url(url)
+    used = _passwords.get(pod_id, "")
+    r = requests.request(method, url, headers=_password_header(used), **kw)
+    if r.status_code != 401 or not pod_id:
+        return r
+    password = _look_up_password(pod_id, refused=used)
+    if not password:
+        return r
+    r.close()
+    for part in (kw.get("files") or {}).values():
+        if hasattr(part[1], "seek"):
+            part[1].seek(0)             # the refused request has read it to the end
+    return requests.request(method, url, headers=_password_header(password), **kw)
 
 
 def gpu_availability(key: str | None = None, cloud: str = "SECURE") -> dict:
@@ -764,12 +830,13 @@ def wait_comfy(pod_id: str, timeout: int = COMFY_TIMEOUT,
     log = log or (lambda _m: None)
     url = proxy_url(pod_id)
     deadline = time.time() + timeout
-    announced = False
+    announced = refused = False
     while time.time() < deadline:
         if should_cancel and should_cancel():
             raise Unavailable("cancelled")
         try:
-            r = requests.get(f"{url}/system_stats", timeout=15)
+            r = comfy_request("GET", f"{url}/system_stats", timeout=15)
+            refused = r.status_code == 401
             if r.status_code == 200:
                 r.json()
                 return url
@@ -779,7 +846,7 @@ def wait_comfy(pod_id: str, timeout: int = COMFY_TIMEOUT,
             log("  waiting for ComfyUI to finish loading...")
             announced = True
         time.sleep(COMFY_INTERVAL)
-    raise Unavailable(f"ComfyUI never answered within {timeout}s")
+    raise Unavailable(PASSWORD_HELP if refused else f"ComfyUI never answered within {timeout}s")
 
 
 # ---------------------------------------------------------------------- #

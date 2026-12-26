@@ -5,6 +5,7 @@ handles uploads, the queue and the history; its "volume" is a dict that two
 servers can share, like two pods on one network volume.
 """
 
+import base64
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from PyQt6.QtWidgets import QApplication
 import comfy_client
 import remote_cleanup
 import run_worker
+import runpod_api
 from comfy_client import ComfyClient, ServerLost, ServerWatch
 from run_worker import RunRequest, RunWorker, new_run_stamp, upload_name
 
@@ -54,6 +56,8 @@ class FakeComfy:
         self.render_time = 0.0
         self.view_failures = 0
         self.upload_500s = 0
+        self.password = ""          # set: 401 for whoever doesn't send it, as RunPod's newer ComfyUI images
+        self.refused = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -69,12 +73,22 @@ class FakeComfy:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def let_in(self):
+                sent = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic ")).decode()
+                if outer.mode == "gone" or not outer.password or sent.partition(":")[2] == outer.password:
+                    return True
+                outer.refused += 1
+                self.reply(401, b"requires a password", "text/plain")
+                return False
+
             def do_GET(self):
-                outer.get(self, urlparse(self.path))
+                if self.let_in():
+                    outer.get(self, urlparse(self.path))
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                outer.post(self, urlparse(self.path).path, body)
+                if self.let_in():
+                    outer.post(self, urlparse(self.path).path, body)
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
@@ -268,6 +282,89 @@ class Names(Case):
     def test_this_app_keeps_to_its_own_folder_on_the_volume(self):
         self.assertEqual([p for _, p in remote_cleanup.app_folders({})],
                          ["runpod-slim/ComfyUI/output/VideoCreatorMulti/", "runpod-slim/ComfyUI/input/VideoCreatorMulti/"])
+
+
+class Password(Case):
+    """A pod whose ComfyUI asks for a password: RunPod's record of the pod has it."""
+    SECRET = "pässwörd: 1\n"
+
+    def setUp(self):
+        super().setUp()
+        self.s = self.server()
+        self.s.password = self.SECRET
+        self.pod = {"id": "p", "env": {"COMFYUI_PASSWORD": self.SECRET}}
+        self.lookups = []
+
+        def get_pod(i, *_a, **_k):
+            self.lookups.append(i)
+            if isinstance(self.pod, Exception):
+                raise self.pod
+            return self.pod
+        for name, value in (("_passwords", {}), ("get_pod", get_pod),
+                            ("pod_id_from_url", lambda url: "p" if url.startswith(self.s.url) else "")):
+            p = mock.patch.object(runpod_api, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_one(self):
+        w = self.worker(self.s, self.image("one", b"pic"))
+        w.run()
+        log = (self.tmp / run_worker.RUN_LOG_NAME).read_text(encoding="utf-8")
+        self.assertIn("Uploading image", log)
+        said = "\n".join([log, *w.seen["log"], *w.seen["failed"]])
+        self.assertNotIn(self.SECRET.strip(), said)
+        self.assertNotIn(base64.b64encode(f"comfyui:{self.SECRET}".encode()).decode(), said)
+        return w
+
+    def test_the_whole_run_works_and_the_password_is_looked_up_once(self):
+        w = self.run_one()
+        self.assertEqual(w.seen["failed"], [])
+        self.assertEqual([Path(p).read_bytes() for p in w.seen["ok"]], [b"pic"], "the picture arrived whole")
+        self.assertEqual((self.lookups, self.s.refused), (["p"], 1))
+
+    def test_a_changed_password_is_looked_up_again(self):
+        self.run_one()
+        self.s.password = "new"
+        self.pod = {"id": "p", "env": {"COMFYUI_PASSWORD": "new"}}
+        self.assertEqual(self.run_one().seen["failed"], [])
+        self.assertEqual(len(self.lookups), 2)
+
+    def test_no_usable_password_is_explained(self):
+        for pod in ({"env": {"COMFYUI_PASSWORD": "{{ RUNPOD_SECRET_x }}"}}, {"env": {"COMFYUI_PASSWORD": "wrong"}},
+                    {"env": {}}, {"env": None}, {}, runpod_api.Fatal("no key"), ValueError("not JSON")):
+            with self.subTest(pod=pod):
+                self.pod = pod
+                runpod_api._passwords.clear()
+                w = self.run_one()
+                self.assertEqual((w.seen["ok"], w.seen["lost"]), ([], []))
+                self.assertIn("asks for a password", w.seen["failed"][0])
+
+    def test_a_pod_without_a_password_is_never_looked_up_or_sent_one(self):
+        self.s.password = ""
+        self.assertEqual(self.run_one().seen["failed"], [])
+        self.assertEqual((self.lookups, runpod_api.comfy_headers(self.s.url)), ([], {}))
+
+    def test_another_server_never_gets_it(self):
+        self.run_one()
+        self.assertEqual(runpod_api.comfy_headers("http://127.0.0.1:8188"), {})
+
+    def test_the_live_progress_connection_gets_it_too(self):
+        import websocket
+        self.run_one()
+        with mock.patch.object(websocket, "create_connection", side_effect=OSError) as connect:
+            self.run_one()
+        self.assertEqual(connect.call_args.kwargs["header"], runpod_api.comfy_headers(self.s.url))
+        self.assertTrue(connect.call_args.kwargs["header"])
+
+
+class PodIds(unittest.TestCase):
+    def test_only_a_real_pod_address_counts(self):
+        of = runpod_api.pod_id_from_url
+        self.assertEqual(of("https://abc123-8188.proxy.runpod.net/upload/image"), "abc123")
+        self.assertEqual(of(runpod_api.proxy_url("abc123") + "/"), "abc123")
+        for url in ("", None, "http://127.0.0.1:8188", "https://abc123-8188.example.com/x.proxy.runpod.net",
+                    "https://abc123-8188.proxy.runpod.net.example.com/"):
+            self.assertEqual(of(url), "", url)
 
 
 class DeadServers(Case):

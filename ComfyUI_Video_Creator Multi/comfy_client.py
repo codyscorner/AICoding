@@ -13,6 +13,7 @@ from typing import Callable
 
 import requests
 
+import runpod_api
 from workflow_tools import STATUS_NODE_LABELS
 
 POLL_EVERY = 3            # seconds between polls when there is no websocket
@@ -91,8 +92,16 @@ class ComfyClient:
     # Basic calls
     # ------------------------------------------------------------------ #
 
+    def _send(self, method: str, path: str, **kw) -> requests.Response:
+        """Every request goes through here, for pods that ask for a password."""
+        r = runpod_api.comfy_request(method, self.url + path, **kw)
+        if r.status_code == 401 and runpod_api.pod_id_from_url(self.url):
+            r.close()
+            raise requests.HTTPError(runpod_api.PASSWORD_HELP, response=r)
+        return r
+
     def test(self) -> dict:
-        r = requests.get(f"{self.url}/system_stats", timeout=15)
+        r = self._send("GET", "/system_stats", timeout=15)
         r.raise_for_status()
         return r.json()
 
@@ -107,7 +116,7 @@ class ComfyClient:
             if n:
                 time.sleep(gap)
             try:
-                code = requests.get(f"{self.url}/system_stats", timeout=(5, 15)).status_code
+                code = runpod_api.comfy_request("GET", f"{self.url}/system_stats", timeout=(5, 15)).status_code
                 if code in (200, 401, 403):
                     return True
             except requests.ReadTimeout:
@@ -131,8 +140,8 @@ class ComfyClient:
             data["subfolder"] = subfolder
         for attempt in range(1, attempts + 1):
             with open(path, "rb") as f:
-                r = requests.post(
-                    f"{self.url}/upload/image",
+                r = self._send(
+                    "POST", "/upload/image",
                     files={"image": (name or path.name, f, ctype)},
                     data=data,
                     timeout=600,
@@ -149,8 +158,8 @@ class ComfyClient:
         return f"{sub}/{name}" if sub else name
 
     def queue(self, workflow: dict) -> str:
-        r = requests.post(
-            f"{self.url}/prompt",
+        r = self._send(
+            "POST", "/prompt",
             json={"prompt": workflow, "client_id": self.client_id, "extra_data": {"extra_pnginfo": {}}},
             timeout=60,
         )
@@ -167,32 +176,32 @@ class ComfyClient:
         """Names the server's Load LoRA nodes accept. Newer ComfyUI exposes
         /models/<folder>; older builds only have /object_info."""
         try:
-            r = requests.get(f"{self.url}/models/{folder}", timeout=20)
+            r = self._send("GET", f"/models/{folder}", timeout=20)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, list):
                     return [str(x) for x in data]
         except (requests.RequestException, ValueError):
             pass
-        r = requests.get(f"{self.url}/object_info/LoraLoaderModelOnly", timeout=20)
+        r = self._send("GET", "/object_info/LoraLoaderModelOnly", timeout=20)
         r.raise_for_status()
         info = r.json().get("LoraLoaderModelOnly", {})
         opts = (info.get("input", {}).get("required", {}).get("lora_name") or [[]])[0]
         return [str(x) for x in opts] if isinstance(opts, list) else []
 
     def history(self, prompt_id: str) -> dict:
-        r = requests.get(f"{self.url}/history/{prompt_id}", timeout=20)
+        r = self._send("GET", f"/history/{prompt_id}", timeout=20)
         r.raise_for_status()
         return r.json().get(prompt_id, {})
 
     def interrupt(self, prompt_id: str = "") -> None:
         if prompt_id:
             try:
-                requests.post(f"{self.url}/queue", json={"delete": [prompt_id]}, timeout=10)
+                self._send("POST", "/queue", json={"delete": [prompt_id]}, timeout=10)
             except Exception:
                 pass
         try:
-            requests.post(f"{self.url}/interrupt", timeout=10)
+            self._send("POST", "/interrupt", timeout=10)
         except Exception:
             pass
 
@@ -216,7 +225,8 @@ class ComfyClient:
 
         ws_url = self.url.replace("https://", "wss://").replace("http://", "ws://")
         try:
-            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self.client_id}", timeout=20)
+            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self.client_id}", timeout=20,
+                                             header=runpod_api.comfy_headers(self.url))
         except Exception as e:  # noqa: BLE001
             self._log(f"Websocket unavailable ({type(e).__name__}) — polling instead")
             self._poll(prompt_id, cancelled)
@@ -316,7 +326,7 @@ class ComfyClient:
         Raises on an execution error, and ServerLost once ``watch`` has seen
         enough."""
         try:
-            r = requests.get(f"{self.url}/queue", timeout=10)
+            r = self._send("GET", "/queue", timeout=10)
             r.raise_for_status()
             q = r.json()
             if prompt_id in [item[1] for item in q.get("queue_running", [])]:
@@ -398,7 +408,7 @@ class ComfyClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(1, attempts + 1):
             try:
-                with requests.get(f"{self.url}/view", params=params, timeout=600, stream=True) as dl:
+                with self._send("GET", "/view", params=params, timeout=600, stream=True) as dl:
                     dl.raise_for_status()
                     with open(dest, "wb") as f:
                         for chunk in dl.iter_content(1024 * 1024):

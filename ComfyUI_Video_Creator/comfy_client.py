@@ -13,6 +13,7 @@ from typing import Callable
 
 import requests
 
+from runpod_api import comfy_get, comfy_headers, comfy_post, comfy_request
 from workflow_tools import STATUS_NODE_LABELS
 
 
@@ -27,7 +28,7 @@ class ComfyClient:
     # ------------------------------------------------------------------ #
 
     def test(self) -> dict:
-        r = requests.get(f"{self.url}/system_stats", timeout=15)
+        r = comfy_get(f"{self.url}/system_stats", timeout=15)
         r.raise_for_status()
         return r.json()
 
@@ -42,7 +43,7 @@ class ComfyClient:
             if n:
                 time.sleep(gap)
             try:
-                code = requests.get(f"{self.url}/system_stats", timeout=(5, 15)).status_code
+                code = comfy_request("GET", f"{self.url}/system_stats", timeout=(5, 15)).status_code
                 if code in (200, 401, 403):
                     return True
             except requests.ReadTimeout:
@@ -59,7 +60,7 @@ class ComfyClient:
         if subfolder:
             data["subfolder"] = subfolder
         with open(path, "rb") as f:
-            r = requests.post(
+            r = comfy_post(
                 f"{self.url}/upload/image",
                 files={"image": (path.name, f, ctype)},
                 data=data,
@@ -72,7 +73,7 @@ class ComfyClient:
         return f"{sub}/{name}" if sub else name
 
     def queue(self, workflow: dict) -> str:
-        r = requests.post(
+        r = comfy_post(
             f"{self.url}/prompt",
             json={"prompt": workflow, "client_id": self.client_id, "extra_data": {"extra_pnginfo": {}}},
             timeout=60,
@@ -90,32 +91,32 @@ class ComfyClient:
         """Names the server's Load LoRA nodes accept. Newer ComfyUI exposes
         /models/<folder>; older builds only have /object_info."""
         try:
-            r = requests.get(f"{self.url}/models/{folder}", timeout=20)
+            r = comfy_get(f"{self.url}/models/{folder}", timeout=20)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, list):
                     return [str(x) for x in data]
         except (requests.RequestException, ValueError):
             pass
-        r = requests.get(f"{self.url}/object_info/LoraLoaderModelOnly", timeout=20)
+        r = comfy_get(f"{self.url}/object_info/LoraLoaderModelOnly", timeout=20)
         r.raise_for_status()
         info = r.json().get("LoraLoaderModelOnly", {})
         opts = (info.get("input", {}).get("required", {}).get("lora_name") or [[]])[0]
         return [str(x) for x in opts] if isinstance(opts, list) else []
 
     def history(self, prompt_id: str) -> dict:
-        r = requests.get(f"{self.url}/history/{prompt_id}", timeout=20)
+        r = comfy_get(f"{self.url}/history/{prompt_id}", timeout=20)
         r.raise_for_status()
         return r.json().get(prompt_id, {})
 
     def interrupt(self, prompt_id: str = "") -> None:
         if prompt_id:
             try:
-                requests.post(f"{self.url}/queue", json={"delete": [prompt_id]}, timeout=10)
+                comfy_post(f"{self.url}/queue", json={"delete": [prompt_id]}, timeout=10)
             except Exception:
                 pass
         try:
-            requests.post(f"{self.url}/interrupt", timeout=10)
+            comfy_post(f"{self.url}/interrupt", timeout=10)
         except Exception:
             pass
 
@@ -138,7 +139,8 @@ class ComfyClient:
 
         ws_url = self.url.replace("https://", "wss://").replace("http://", "ws://")
         try:
-            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self.client_id}", timeout=20)
+            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self.client_id}", timeout=20,
+                                             header=comfy_headers(self.url))
         except Exception as e:  # noqa: BLE001
             self._log(f"Websocket unavailable ({type(e).__name__}) — polling instead")
             self._poll(prompt_id, cancelled)
@@ -228,7 +230,7 @@ class ComfyClient:
             time.sleep(3)
             elapsed += 3
             try:
-                q = requests.get(f"{self.url}/queue", timeout=10).json()
+                q = comfy_get(f"{self.url}/queue", timeout=10).json()
                 running = [item[1] for item in q.get("queue_running", [])]
                 pending = [item[1] for item in q.get("queue_pending", [])]
                 if prompt_id in running:
@@ -288,7 +290,7 @@ class ComfyClient:
         }
         dl = None
         for attempt in range(attempts):
-            dl = requests.get(f"{self.url}/view", params=params, timeout=600, stream=True)
+            dl = comfy_get(f"{self.url}/view", params=params, timeout=600, stream=True)
             if dl.status_code == 200:
                 break
             self._log(f"Not ready, retrying ({attempt + 1}/{attempts})...")

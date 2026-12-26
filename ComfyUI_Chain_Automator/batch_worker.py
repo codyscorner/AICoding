@@ -15,6 +15,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from metadata_parser import extract_segment_prompt, ffmetadata_escape, build_prompts_text
 from remote_cleanup import OutputCleaner, enabled as cleanup_enabled
+from runpod_api import comfy_get, comfy_headers, comfy_post
 
 logger = logging.getLogger("batch_chain")
 logger.setLevel(logging.DEBUG)
@@ -220,11 +221,11 @@ class BatchChainWorker(QThread):
 
     def _interrupt_server(self):
         try:
-            requests.post(f"{self._url}/queue", json={"delete": [self._active_prompt_id]}, timeout=10)
+            comfy_post(f"{self._url}/queue", json={"delete": [self._active_prompt_id]}, timeout=10)
         except Exception:
             pass
         try:
-            requests.post(f"{self._url}/interrupt", timeout=10)
+            comfy_post(f"{self._url}/interrupt", timeout=10)
         except Exception:
             pass
 
@@ -398,7 +399,7 @@ class BatchChainWorker(QThread):
 
     def _upload_batch_image(self, image_path: Path, subfolder: str, filename: str):
         with open(image_path, 'rb') as f:
-            resp = requests.post(
+            resp = comfy_post(
                 f"{self._url}/upload/image",
                 files={"image": (filename, f, "image/png")},
                 data={"type": "input", "subfolder": subfolder, "overwrite": "true"},
@@ -513,7 +514,7 @@ class BatchChainWorker(QThread):
 
     def _download_batch_outputs(self, seg: int, prompt_id: str, n: int, workflow: dict | None = None) -> list[Path]:
         history_url = f"{self._url}/history/{prompt_id}"
-        resp = requests.get(history_url, timeout=15)
+        resp = comfy_get(history_url, timeout=15)
         resp.raise_for_status()
         history = resp.json().get(prompt_id, {})
         outputs = history.get("outputs", {})
@@ -554,7 +555,7 @@ class BatchChainWorker(QThread):
                     self._log(f"  Downloading {i}/{n}: {filename}")
                     params = {"filename": filename, "subfolder": subfolder, "type": "output"}
                     for attempt in range(6):
-                        dl = requests.get(f"{self._url}/view", params=params, timeout=300, stream=True)
+                        dl = comfy_get(f"{self._url}/view", params=params, timeout=300, stream=True)
                         if dl.status_code == 200:
                             break
                         self._log(f"  Not ready, retrying ({attempt+1}/6)...")
@@ -596,7 +597,7 @@ class BatchChainWorker(QThread):
             self._log(f"  Downloading {idx+1}/{len(all_files)}: {filename}")
             params = {"filename": filename, "subfolder": subfolder, "type": "output"}
             for attempt in range(6):
-                dl = requests.get(f"{self._url}/view", params=params, timeout=300, stream=True)
+                dl = comfy_get(f"{self._url}/view", params=params, timeout=300, stream=True)
                 if dl.status_code == 200:
                     break
                 self._log(f"  Not ready, retrying ({attempt+1}/6)...")
@@ -864,7 +865,7 @@ class BatchChainWorker(QThread):
             self._log(f"Cleared {removed} file(s) from temp folder.")
 
     def _queue_prompt(self, workflow: dict) -> str:
-        resp = requests.post(
+        resp = comfy_post(
             f"{self._url}/prompt",
             json={"prompt": workflow, "client_id": self._client_id, "extra_data": {"extra_pnginfo": {}}},
             timeout=30
@@ -884,7 +885,7 @@ class BatchChainWorker(QThread):
     def _history_done(self, prompt_id: str, seg: int) -> bool:
         """Check /history once. True if the prompt finished (or recovered via
         the already-exists path); raises on a real execution error."""
-        h = requests.get(f"{self._url}/history/{prompt_id}", timeout=10).json()
+        h = comfy_get(f"{self._url}/history/{prompt_id}", timeout=10).json()
         if prompt_id not in h:
             return False
         status = h[prompt_id].get("status", {})
@@ -907,7 +908,8 @@ class BatchChainWorker(QThread):
 
         ws_url = self._url.replace("https://", "wss://").replace("http://", "ws://")
         try:
-            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self._client_id}", timeout=20)
+            ws = websocket.create_connection(f"{ws_url}/ws?clientId={self._client_id}", timeout=20,
+                                             header=comfy_headers(self._url))
         except Exception as e:
             self._log(f"[Segment {seg}/{self._total_segs}] Websocket unavailable ({type(e).__name__}) — using polling")
             self._poll_until_done(prompt_id, seg)
@@ -986,7 +988,7 @@ class BatchChainWorker(QThread):
             time.sleep(3)
             elapsed += 3
             try:
-                q = requests.get(queue_url, timeout=10).json()
+                q = comfy_get(queue_url, timeout=10).json()
                 running = [item[1] for item in q.get("queue_running", [])]
                 pending = [item[1] for item in q.get("queue_pending", [])]
                 if prompt_id in running:
