@@ -12,8 +12,9 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 - [x] **Live test with two real pods** (v0.2.1, 2026-12-24): both rendering at once, the shared queue, the checkbox.
       The user then started one from the app (the other seven were taken). Not tried on real pods yet: stopping from the app, a limit
       being reached, and the automatic look for missing pods
-- [ ] **Step 4 — a queue that survives a restart (SQLite)**
-- [ ] Own icon (it still has Video Creator's), first EXE build
+- [x] **Step 4 — a queue that survives a restart (SQLite)** (v0.3.0)
+- [x] First EXE build (v0.3.0, 2026-12-24)
+- [ ] Own icon (it still has Video Creator's)
 
 ## Step 3 — several pods, one queue
 
@@ -56,7 +57,14 @@ then it can be merged back, because **Max servers = 1** should behave exactly li
 
 ## Step 4 — saved queue
 
-- The queue is kept in SQLite, so closing the app or a crash doesn't lose it.
+- `queue_store.py` keeps every unfinished run in `video_creator_queue.db`. `MainWindow._save_queue` hands it the whole
+  picture after each change (once per event, so a multi-select is one write) and it writes the difference in one transaction.
+- **Nothing from last time starts without a yes**, because that can start pods. Until then the runs are in `MainWindow._saved`,
+  not in the queue, so handing out runs works exactly as before.
+- Runs in the model check are in neither list while a question is open, so they are tracked in `_in_model_check`.
+- The file is locked while the app is open. Two apps with one queue would render, and pay for, everything twice.
+- Not done: after a crash the pod may still be rendering, or have finished, the video that was cut off. It is made again
+  instead of being picked up from the pod. Saving the prompt id with the run would make that possible.
 
 ## Rules
 

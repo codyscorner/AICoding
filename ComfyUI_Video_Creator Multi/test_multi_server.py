@@ -400,7 +400,7 @@ class Checkbox(Window):
         self.spin(lambda: self.win._hold == "unchecked", "the queue is held")
         self.settle()
         self.assertEqual((len(self.win._queue), len(self.videos())), (2, 2))
-        self.assertIn("no pod is ticked", self.win._image_panel._queue_lbl.text())
+        self.assertIn("no pod is ticked", self.win._image_panel._queue_lbl.fullText())
         self.queue(1, first=4)
         self.assertEqual(len(self.rp.started), 2)
         self.row("a").use.click()

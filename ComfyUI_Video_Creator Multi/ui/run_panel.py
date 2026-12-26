@@ -549,9 +549,9 @@ class RunPanel(QWidget):
         # since that's where a queued-up click actually needs to be seen.
         queue_row = QHBoxLayout()
         queue_row.setSpacing(8)
-        self._queue_lbl = QLabel("")
+        self._queue_lbl = ElidedLabel("")          # a long file name must not widen the window
         self._queue_lbl.setStyleSheet(f"color: {COLORS['warning']}; font-weight: bold;")
-        queue_row.addWidget(self._queue_lbl)
+        queue_row.addWidget(self._queue_lbl, stretch=1)
         self._view_queue_btn = QPushButton("📋 View Queue…")
         self._view_queue_btn.setObjectName("secondary_btn")
         self._view_queue_btn.setToolTip("See every run waiting its turn — workflow, source, prompt and settings")
@@ -561,7 +561,6 @@ class RunPanel(QWidget):
         self._clear_queue_btn.setObjectName("secondary_btn")
         self._clear_queue_btn.clicked.connect(self.clear_queue_requested.emit)
         queue_row.addWidget(self._clear_queue_btn)
-        queue_row.addStretch()
         root.addLayout(queue_row)
         self._queue_lbl.setVisible(False)
         self._view_queue_btn.setVisible(False)
@@ -1965,10 +1964,9 @@ class RunPanel(QWidget):
         # joins the entry it was reused from instead of adding a new row.
         record = find_or_append_entry if self._history_recording_suppressed else append_entry
         try:
-            req.history_index = record(
-                self._workflow_path,
-                make_entry(self._prompt_tuples(), self._collect_settings(),
-                           source.name if source else ""))
+            entry = make_entry(self._prompt_tuples(), self._collect_settings(), source.name if source else "")
+            req.history_index = record(self._workflow_path, entry)
+            req.history_time = entry["timestamp"]
         except Exception:  # noqa: BLE001
             req.history_index = None
         self.run_requested.emit(req)
@@ -2002,18 +2000,26 @@ Queue it anyway?""",
     def set_queue_probe(self, probe):
         self._queue_probe = probe
 
-    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = "", held: str = "", running: int = 1):
+    def set_queue_status(self, count: int, tooltip: str = "", next_up: str = "", held: str = "", running: int = 1,
+                         saved: int = 0):
         """Reflects the app-wide queue, shared by both tabs and every server.
-        held: why nothing is running yet ("waiting for a RunPod pod"), or ""."""
-        for w in (self._queue_lbl, self._view_queue_btn, self._clear_queue_btn):
-            w.setVisible(count > 0)
+        held: why nothing is running yet ("waiting for a RunPod pod"), or "".
+        saved: videos from last time that aren't in the queue."""
+        self._queue_lbl.setVisible(count + saved > 0)
+        self._view_queue_btn.setVisible(count + saved > 0)
+        self._clear_queue_btn.setVisible(count > 0)
         if count:
             text = f"⏳ {count} held, {held}" if held else (
                 f"⏳ {count} queued behind {'this run' if running <= 1 else f'the {running} runs going on'}")
+            if saved:
+                text += f"  ·  {saved} saved from last time"
             if next_up:
                 text += f"  —  next: {next_up}"
-            self._queue_lbl.setText(text)
-            self._queue_lbl.setToolTip(tooltip)
+        else:
+            text, tooltip = f"{saved} saved from last time, not in the queue", ""
+        self._queue_lbl.setFullText(text)
+        if tooltip:
+            self._queue_lbl.setToolTip(f"{text}\n\n{tooltip}")
 
     def show_preparing(self, message: str):
         """Immediate feedback between clicking Run and the job actually
@@ -2101,7 +2107,7 @@ Queue it anyway?""",
         # have already switched workflows to queue a different one.
         if req is not None and req.history_index is not None:
             add_results(req.workflow_path, req.history_index, [Path(p).name for p in paths], timing,
-                        source=req.source_path.name if req.source_path is not None else "")
+                        source=req.source_path.name if req.source_path is not None else "", when=req.history_time)
 
     def show_failed(self, run: RunProgress, message: str):
         """This tab's last run ended without a video."""
